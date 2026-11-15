@@ -362,30 +362,25 @@ class TestFlightMonitor(unittest.TestCase):
         self.assertEqual(fm.depart_from, "2027-02-01")
         self.assertEqual(fm.depart_to, "2027-02-28")
 
-    def test_telegram_ipv4_forced_and_retry_on_handshake_timeout(self):
-        import socket
-        from unittest.mock import MagicMock
-        from core.telegram_api import TelegramAPI, _telegram_ipv4_getaddrinfo
+    def test_standard_urlopen_and_ha_fallback(self):
+        import urllib.request
+        from core.telegram_api import TelegramAPI
 
-        # 1) Проверяем, что для api.telegram.org принудительно подставляется socket.AF_INET
-        with patch.object(socket, "_orig_getaddrinfo", return_value=[]) as mock_gai:
-            _telegram_ipv4_getaddrinfo("api.telegram.org", 443)
-            mock_gai.assert_called_once_with("api.telegram.org", 443, socket.AF_INET)
-
-        # 2) Проверяем повторный запрос при обрыве первого TLS-рукопожатия
         api = TelegramAPI(self.app, store=self.store)
         api.bot_token = "test_token"
-        mock_resp = MagicMock()
-        mock_resp.ok = True
-        mock_resp.json.return_value = {"ok": True, "result": {"message_id": 436}}
-        with patch.object(
-            api._session,
-            "post",
-            side_effect=[ TimeoutError("The handshake operation timed out"), mock_resp ],
-        ) as mock_post:
-            res = api._tg_api("editMessageText", {"chat_id": 123, "message_id": 436})
-            self.assertEqual(mock_post.call_count, 2)
-            self.assertTrue(res["ok"])
+        api.chat_id = 123
+        api.main_message_id = 436
+
+        with patch.object(urllib.request, "urlopen", side_effect=OSError("timeout")):
+            api.render_message(text="<b>Fallback</b>", inline_keyboard=[[("OK", "/ok")]], rich_html="<h3>Rich</h3>")
+            self.app.call_service.assert_called_with(
+                "telegram_bot/edit_message",
+                message_id=436,
+                message="<b>Fallback</b>",
+                parse_mode="html",
+                inline_keyboard=[[("OK", "/ok")]],
+                chat_id=123,
+            )
 
 
 if __name__ == "__main__":
