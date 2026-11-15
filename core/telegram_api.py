@@ -1,9 +1,31 @@
 import json
+import socket
 import time
 import urllib.error
 import urllib.request
 from config import TELEGRAM_CONFIG
 from core.store import Store
+
+try:
+    import requests
+except ImportError:
+    requests = None
+
+# Принудительно используем IPv4 (AF_INET) для api.telegram.org:
+# роутеры со Steer / Podkop / ipset / nftset маршрутизируют в туннель только IPv4,
+# а при попытке подключения по IPv6 трафик идёт мимо туннеля напрямую к провайдеру,
+# где ТСПУ блокирует TLS ClientHello (_ssl.c: The handshake operation timed out).
+if not hasattr(socket, "_orig_getaddrinfo"):
+    socket._orig_getaddrinfo = socket.getaddrinfo
+
+
+def _telegram_ipv4_getaddrinfo(host, port, family=0, *args, **kwargs):
+    if host and "telegram.org" in str(host):
+        family = socket.AF_INET
+    return socket._orig_getaddrinfo(host, port, family, *args, **kwargs)
+
+
+socket.getaddrinfo = _telegram_ipv4_getaddrinfo
 
 
 class TelegramAPI:
@@ -15,11 +37,12 @@ class TelegramAPI:
         self.bot_token = TELEGRAM_CONFIG.get("bot_token")
         self.last_text = None
         self.last_keyboard = None
+        self._session = self._build_session()
         self._opener = self._build_opener()
 
         self.app.log(
             f"TelegramAPI initialized: bot_token={'SET' if self.bot_token else 'NOT SET'}, "
-            f"chat_id={self.chat_id}, main_message_id={self.main_message_id}"
+            f"chat_id={self.chat_id}, main_message_id={self.main_message_id} (IPv4 forced)"
         )
 
     # ───────────── Персистентное состояние ─────────────
@@ -42,6 +65,18 @@ class TelegramAPI:
         self.last_keyboard = None
 
     # ───────────── Прямые вызовы Telegram Bot API (Rich Tables) ─────────────
+
+    def _build_session(self):
+        """Создаёт постоянную HTTP Keep-Alive сессию requests (с поддержкой прокси из TELEGRAM_CONFIG)."""
+        if requests is None:
+            return None
+        session = requests.Session()
+        proxy = TELEGRAM_CONFIG.get("proxy")
+        if isinstance(proxy, list):
+            proxy = proxy[0] if proxy else None
+        if proxy and isinstance(proxy, str):
+            session.proxies.update({"http": proxy, "https": proxy})
+        return session
 
     def _build_opener(self):
         """Создаёт urllib opener: прямое подключение или через прокси из TELEGRAM_CONFIG."""
@@ -91,32 +126,70 @@ class TelegramAPI:
 
         return urllib.request.build_opener()
 
-    def _tg_api(self, method, payload, timeout=5, quiet=False):
-        """Выполняет прямой HTTP-запрос к Telegram Bot API."""
+    def _tg_api(self, method, payload, timeout=8, quiet=False):
+        """Выполняет HTTP-запрос к Telegram Bot API по IPv4 с переиспользованием TLS-сессии и повтором при сбое рукопожатия."""
         if not self.bot_token:
             return None
         url = f"https://api.telegram.org/bot{self.bot_token}/{method}"
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
-        t0 = time.monotonic()
-        try:
-            with self._opener.open(req, timeout=timeout) as resp:
-                dur = time.monotonic() - t0
-                result = json.loads(resp.read().decode("utf-8"))
-                self.app.log(f"[OK] Telegram API {method} OK ({int(dur * 1000)}ms)")
-                return result
-        except urllib.error.HTTPError as e:
-            body = e.read().decode("utf-8", errors="replace")
-            if not quiet:
-                self.app.log(f"[ERROR] Telegram API error {e.code} for {method}: {body}")
-            try:
-                return json.loads(body)
-            except Exception:
-                return {"ok": False, "error_code": e.code, "description": body}
-        except Exception as e:
-            if not quiet:
-                self.app.log(f"[ERROR] Telegram API call {method} failed: {e}")
+        headers = {"Content-Type": "application/json"}
+
+        # 1. Предпочитаем requests.Session (Keep-Alive соединение поверх IPv4 без лишних TLS-рукопожатий)
+        if self._session is not None:
+            last_exc = None
+            for attempt in range(2):
+                t0 = time.monotonic()
+                try:
+                    resp = self._session.post(url, data=data, headers=headers, timeout=timeout)
+                    dur = time.monotonic() - t0
+                    try:
+                        result = resp.json()
+                    except Exception:
+                        result = {
+                            "ok": False,
+                            "error_code": resp.status_code,
+                            "description": resp.text,
+                        }
+                    if resp.ok:
+                        self.app.log(f"[OK] Telegram API {method} OK ({int(dur * 1000)}ms)")
+                    elif not quiet:
+                        self.app.log(f"[ERROR] Telegram API error {resp.status_code} for {method}: {resp.text}")
+                    return result
+                except Exception as e:
+                    last_exc = e
+                    # Сбрасываем пул при обрыве/таймауте туннеля и пробуем ещё раз
+                    try:
+                        self._session.close()
+                    except Exception:
+                        pass
+            if not quiet and last_exc is not None:
+                self.app.log(f"[ERROR] Telegram API call {method} failed: {last_exc}")
             return None
+
+        # 2. Fallback на urllib, если requests не установлен
+        req = urllib.request.Request(url, data=data, headers=headers)
+        last_exc = None
+        for attempt in range(2):
+            t0 = time.monotonic()
+            try:
+                with self._opener.open(req, timeout=timeout) as resp:
+                    dur = time.monotonic() - t0
+                    result = json.loads(resp.read().decode("utf-8"))
+                    self.app.log(f"[OK] Telegram API {method} OK ({int(dur * 1000)}ms)")
+                    return result
+            except urllib.error.HTTPError as e:
+                body = e.read().decode("utf-8", errors="replace")
+                if not quiet:
+                    self.app.log(f"[ERROR] Telegram API error {e.code} for {method}: {body}")
+                try:
+                    return json.loads(body)
+                except Exception:
+                    return {"ok": False, "error_code": e.code, "description": body}
+            except Exception as e:
+                last_exc = e
+        if not quiet and last_exc is not None:
+            self.app.log(f"[ERROR] Telegram API call {method} failed: {last_exc}")
+        return None
 
     def _build_inline_markup(self, inline_keyboard):
         """Преобразует список кнопок в формат InlineKeyboardMarkup."""
