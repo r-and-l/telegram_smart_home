@@ -296,8 +296,19 @@ class TelegramAPI:
             self.app.log(f"Error sending notification: {e}")
         return None
 
-    def edit_notification(self, message_id, text, inline_keyboard=None, parse_mode="html"):
+    def edit_notification(self, message_id, text, inline_keyboard=None, parse_mode="html", rich_html=None):
         """Редактирует уведомление. Возвращает True при успехе."""
+        if rich_html and self.bot_token and self.chat_id:
+            status = self._edit_rich_message(
+                message_id,
+                inline_keyboard=inline_keyboard,
+                rich_html=rich_html,
+            )
+            if status is True:
+                return True
+            if status == "missing":
+                return False
+
         if self.bot_token and self.chat_id:
             payload = {
                 "chat_id": self.chat_id,

@@ -36,13 +36,21 @@ def _btn_row(buttons_html, align=None):
     return f'<tg-button-row{align_attr}>{"".join(buttons_html)}</tg-button-row>'
 
 
+def _paired_btn_rows(buttons_html, align="center"):
+    """Раскладывает кнопки в сетку по 2 в ряд."""
+    return [
+        _btn_row(buttons_html[i:i + 2], align=align)
+        for i in range(0, len(buttons_html), 2)
+    ]
+
+
 def _device_icon(state):
     return "🟢" if state == "on" else "⚫"
 
 
-def _device_time_on(app, entity, state):
-    """Время работы устройства в минутах."""
-    if state != "on":
+def _device_minutes_on(app, entity, state):
+    """Целое число минут во включённом состоянии или None."""
+    if state != "on" or app is None:
         return None
     last_changed = app.get_state(entity, attribute="last_changed")
     if not last_changed:
@@ -51,35 +59,239 @@ def _device_time_on(app, entity, state):
         changed_time = datetime.fromisoformat(last_changed.replace("Z", "+00:00"))
     except Exception:
         return None
-    minutes = int((datetime.now(changed_time.tzinfo) - changed_time).total_seconds() / 60)
+    return max(0, int((datetime.now(changed_time.tzinfo) - changed_time).total_seconds() / 60))
+
+
+def _device_time_on(app, entity, state):
+    """Время работы устройства в минутах."""
+    minutes = _device_minutes_on(app, entity, state)
+    if minutes is None:
+        return None
     return f"💡 {minutes} мин"
+
+
+def _extract_climate_sensor(app, sensor_item):
+    """Извлекает (clean_name, temp_val, hum_val, fallback_val) из описания датчика."""
+    raw_name = sensor_item["name"]
+    entity_data = sensor_item.get("entity")
+    clean_name = raw_name.replace("Т в ", "").replace("Т ", "").strip().capitalize()
+    temp_val = None
+    hum_val = None
+    fallback_val = None
+
+    if isinstance(entity_data, dict):
+        temp_entity = entity_data.get("temperature")
+        hum_entity = entity_data.get("humidity")
+        temp_val = app.get_state(temp_entity) if temp_entity else None
+        hum_val = app.get_state(hum_entity) if hum_entity else None
+    elif isinstance(entity_data, list):
+        for ent in entity_data:
+            if isinstance(ent, str):
+                val = app.get_state(ent)
+                if val is not None:
+                    if "temp" in ent or "temperatura" in ent:
+                        temp_val = val
+                    elif "vlag" in ent or "vlazhnost" in ent or "hum" in ent:
+                        hum_val = val
+    elif isinstance(entity_data, str):
+        val = app.get_state(entity_data)
+        if val is not None:
+            ent_lower = entity_data.lower()
+            if "temp" in ent_lower or "temperatura" in ent_lower:
+                temp_val = val
+            elif "vlag" in ent_lower or "vlazhnost" in ent_lower or "hum" in ent_lower:
+                hum_val = val
+            else:
+                fallback_val = str(val)
+        else:
+            fallback_val = "нет данных"
+
+    return clean_name, temp_val, hum_val, fallback_val
+
+
+def _climate_comfort_badge(temp_val, hum_val):
+    """Краткий статус микроклимата по температуре и влажности."""
+    issues = []
+    has_numeric = False
+
+    if temp_val is not None:
+        try:
+            temp = float(str(temp_val).replace(",", "."))
+            has_numeric = True
+            if temp < 20.0:
+                issues.append("🥶 Прохладно")
+            elif temp > 26.0:
+                issues.append("🔥 Жарко")
+        except (ValueError, TypeError):
+            pass
+
+    if hum_val is not None:
+        try:
+            hum = float(str(hum_val).replace(",", "."))
+            has_numeric = True
+            if hum < 30.0:
+                issues.append("🌵 Сухо")
+            elif hum > 65.0:
+                issues.append("💦 Сыро")
+        except (ValueError, TypeError):
+            pass
+
+    if issues:
+        return " · ".join(issues)
+    return "✅ Комфорт" if has_numeric else "ℹ️ Нет данных"
+
+
+def _to_float(val):
+    if val is None:
+        return None
+    try:
+        return float(str(val).replace(",", "."))
+    except (ValueError, TypeError):
+        return None
+
+
+def _build_home_status_rows(app=None, ac_device=None, light_monitor=None, flight_monitor=None):
+    """Строит строки сводной KPI-таблицы для главного экрана."""
+    rows = []
+
+    if app is not None:
+        lights_list = devices.controllable("lights")
+        on_lights = [n for n, e in lights_list if app.get_state(e) == "on"]
+        if lights_list:
+            light_status = (
+                f"🟢 {len(on_lights)} / {len(lights_list)} вкл"
+                if on_lights else f"⚫ Выкл (0 / {len(lights_list)})"
+            )
+        else:
+            light_status = "—"
+
+        if light_monitor is not None:
+            overdue = sum(
+                len(ents) for ents in (getattr(light_monitor, "notifications", {}) or {}).values()
+                if ents
+            )
+            active_timers = len(getattr(light_monitor, "active_timers", {}) or {})
+            if overdue:
+                light_status += f" · 🔔 {overdue} просроч."
+            elif active_timers:
+                light_status += f" · ⏱ {active_timers} тайм."
+        rows.append(("💡 Свет", light_status))
+
+        blinds_list = devices.controllable("blinds")
+        if blinds_list:
+            open_blinds = [
+                n for n, e in blinds_list
+                if str(app.get_state(e)).lower() in ("open", "opening")
+            ]
+            blind_status = (
+                f"☀️ {len(open_blinds)} / {len(blinds_list)} откр"
+                if open_blinds else f"🌙 Закрыты (0 / {len(blinds_list)})"
+            )
+            rows.append(("🪟 Шторы", blind_status))
+
+        sensor_items = [
+            d for d in devices.by_type("climate")
+            if not (isinstance(d.get("entity"), str) and str(d["entity"]).startswith("climate."))
+        ]
+        temps, hums = [], []
+        for s in sensor_items:
+            _name, t_val, h_val, _fb = _extract_climate_sensor(app, s)
+            t_num = _to_float(t_val)
+            h_num = _to_float(h_val)
+            if t_num is not None:
+                temps.append(t_num)
+            if h_num is not None:
+                hums.append(h_num)
+
+        climate_parts = []
+        if temps:
+            climate_parts.append(f"🌡 {sum(temps) / len(temps):.1f}°C")
+        if hums:
+            climate_parts.append(f"💧 {sum(hums) / len(hums):.0f}%")
+        if ac_device and ac_device.get("entity"):
+            ac_state = app.get_state(ac_device["entity"])
+            if ac_state is not None:
+                ac_on = str(ac_state).lower() not in ("off", "unavailable", "unknown")
+                climate_parts.append("❄️ Кондей вкл" if ac_on else "⚫ Кондей выкл")
+        if climate_parts:
+            rows.append(("🌡 Климат", " · ".join(climate_parts)))
+
+    if flight_monitor is not None and hasattr(flight_monitor, "status_summary"):
+        summary = flight_monitor.status_summary() or {}
+        results = summary.get("last_results") or []
+        if results:
+            cheapest = min(results, key=lambda r: r.get("price", float("inf")))
+            price = cheapest.get("price", "?")
+            orig = cheapest.get("origin", "")
+            dest = cheapest.get("destination", "")
+            route = f" ({orig} → {dest})" if orig and dest else ""
+            rows.append(("✈️ Билеты", f"💰 от {price} ₽{route}"))
+        elif summary.get("enabled"):
+            origs = "/".join(summary.get("origins") or [])
+            dests = "/".join(summary.get("destinations") or [])
+            check_t = summary.get("check_time", "")
+            rows.append(("✈️ Билеты", f"🟢 {origs} → {dests} в {check_t}"))
+        else:
+            rows.append(("✈️ Билеты", "⏸ Мониторинг на паузе"))
+
+    return rows
 
 
 # ───────────── Главное меню ─────────────
 
-def render_main_menu(categories, ac_device=None):
-    """Rich HTML для главного меню — таблица-сетка с кнопками в ячейках."""
-    buttons = [
-        (data.get("button_label"), f"/menu:{category}")
-        for category, data in categories.items()
-        if data.get("button_label")
-    ]
-    if ac_device:
-        buttons.append(("❄️ Кондей", f"/menu:ac:{ac_device['entity']}"))
-    buttons.append(("⏱ Таймеры", "/menu:timers"))
-    buttons.append(("✈️ Билеты", "/menu:flights"))
-    buttons.append(("🌙 Ночной режим", "/night_mode"))
+def render_main_menu(categories, ac_device=None, app=None,
+                     light_monitor=None, flight_monitor=None, banner_html=None):
+    """Rich HTML для главного меню — живая KPI-карточка и 2-колоночная навигация."""
+    lines = ["<h3>🏠 Умный дом · Панель управления</h3>"]
 
-    # Собираем таблицу по 2 кнопки в ряду
-    lines = ["<h3>🏠 Умный дом</h3>", '<table compact>']
-    for i in range(0, len(buttons), 2):
-        pair = buttons[i:i + 2]
-        cells = "".join(
-            f'<td align="center">{_btn(text, data)}</td>'
-            for text, data in pair
+    if banner_html:
+        lines.append(f"<blockquote>{banner_html}</blockquote>")
+
+    status_rows = _build_home_status_rows(
+        app=app,
+        ac_device=ac_device,
+        light_monitor=light_monitor,
+        flight_monitor=flight_monitor,
+    )
+    if status_rows:
+        lines.append('<table bordered compact>')
+        lines.append("<tr><th>Раздел</th><th>Состояние</th></tr>")
+        for label, value in status_rows:
+            lines.append(
+                f"<tr><td><b>{escape(label)}</b></td><td>{escape(str(value))}</td></tr>"
+            )
+        lines.append("</table>")
+
+    lights_on = (
+        app is not None
+        and any(app.get_state(e) == "on" for _n, e in devices.controllable("lights"))
+    )
+    ac_on = (
+        app is not None
+        and ac_device is not None
+        and str(app.get_state(ac_device["entity"])).lower() not in ("none", "off", "unavailable", "unknown")
+    )
+
+    nav_buttons = []
+    for category, data in categories.items():
+        label = data.get("button_label")
+        if not label:
+            continue
+        style = "success" if (category == "lights" and lights_on) else None
+        nav_buttons.append(_btn(label, f"/menu:{category}", style=style))
+
+    if ac_device:
+        nav_buttons.append(
+            _btn("❄️ Кондей", f"/menu:ac:{ac_device['entity']}",
+                 style="success" if ac_on else None)
         )
-        lines.append(f"<tr>{cells}</tr>")
-    lines.append("</table>")
+    nav_buttons.append(_btn("⏱ Таймеры", "/menu:timers"))
+    nav_buttons.append(_btn("✈️ Билеты", "/menu:flights", style="primary"))
+
+    lines.extend(_paired_btn_rows(nav_buttons, align="center"))
+    lines.append(_btn_row([
+        _btn("🌙 Ночной режим", "/night_mode", style="danger"),
+    ], align="center"))
 
     return "\n".join(lines)
 
@@ -89,7 +301,7 @@ def render_main_menu(categories, ac_device=None):
 def render_device_menu(app, title, category, device_list):
     """
     Rich HTML для меню управляемых устройств.
-    Каждое устройство — строка с иконкой, названием и кнопкой toggle.
+    Содержит сводную карточку активных приборов и 2-колоночную сетку кнопок.
     """
     clean_title = title.replace("*", "").strip()
     lines = [f"<h3>{escape(clean_title)}</h3>"]
@@ -99,24 +311,54 @@ def render_device_menu(app, title, category, device_list):
         lines.append(_btn_row([_btn("⬅️ Назад", "/back")], align="center"))
         return "\n".join(lines)
 
+    active_labels = []
+    toggle_buttons = []
+
     for name, entity in device_list:
         state = app.get_state(entity)
-        icon = _device_icon(state)
-        extra = _device_time_on(app, entity, state) or ""
+        is_climate = entity.startswith("climate.")
+        is_active = (
+            str(state).lower() not in ("none", "off", "unavailable", "unknown")
+            if is_climate else state == "on"
+        )
+        icon = "🟢" if is_active else "⚫"
 
-        is_on = state == "on"
-
-        if entity.startswith("climate."):
-            action_btn = _btn(f"{icon} {name}", f"/menu:ac:{entity}")
+        if is_climate:
+            toggle_buttons.append(
+                _btn(f"{icon} {name}", f"/menu:ac:{entity}",
+                     style="success" if is_active else None)
+            )
+            if is_active:
+                active_labels.append(name)
         else:
-            style = "success" if is_on else None
-            action_btn = _btn(f"{icon} {name}", f"/toggle:{entity}", style=style)
+            mins = _device_minutes_on(app, entity, state)
+            if is_active and mins is not None:
+                btn_label = f"{icon} {name} · {mins}м"
+                active_labels.append(f"{name} ({mins}м)")
+            else:
+                btn_label = f"{icon} {name}"
+                if is_active:
+                    active_labels.append(name)
+            toggle_buttons.append(
+                _btn(btn_label, f"/toggle:{entity}",
+                     style="success" if is_active else None)
+            )
 
-        row_parts = [action_btn]
-        if extra:
-            row_parts.append(_btn_disabled(extra))
+    total = len(device_list)
+    active_count = len(active_labels)
+    lines.append('<table bordered compact>')
+    lines.append(
+        f"<tr><td><b>Активно</b></td>"
+        f"<td>{'🟢' if active_count else '⚫'} {active_count} из {total}</td></tr>"
+    )
+    if active_labels:
+        lines.append(
+            f"<tr><td><b>Работают сейчас</b></td>"
+            f"<td>{escape(', '.join(active_labels))}</td></tr>"
+        )
+    lines.append("</table>")
 
-        lines.append(_btn_row(row_parts))
+    lines.extend(_paired_btn_rows(toggle_buttons, align="center"))
 
     nav_btns = [_btn("⬅️ Назад", "/back")]
     if category == "lights":
@@ -128,74 +370,87 @@ def render_device_menu(app, title, category, device_list):
 # ───────────── Меню климата (устройства + датчики) ─────────────
 
 def render_climate_menu(app, title, device_list, sensor_items):
-    """Rich HTML для климатического меню: устройства + таблица датчиков."""
-    html = render_device_menu(app, title, "climate", device_list)
+    """Rich HTML для климатического меню: быстрый доступ к приборам и 4-колоночная таблица датчиков."""
+    clean_title = title.replace("*", "").strip()
+    lines = [f"<h3>{escape(clean_title)}</h3>"]
+
+    if device_list:
+        device_btns = []
+        for name, entity in device_list:
+            state = app.get_state(entity)
+            if entity.startswith("climate."):
+                is_on = str(state).lower() not in ("none", "off", "unavailable", "unknown")
+                icon = "❄️" if is_on else "⚫"
+                style = "primary" if is_on else None
+                device_btns.append(_btn(f"{icon} {name}", f"/menu:ac:{entity}", style=style))
+            else:
+                is_on = state == "on"
+                icon = _device_icon(state)
+                style = "success" if is_on else None
+                device_btns.append(_btn(f"{icon} {name}", f"/toggle:{entity}", style=style))
+        lines.extend(_paired_btn_rows(device_btns, align="center"))
 
     if sensor_items:
-        sensor_lines = [
-            "<h4>🌡️ Датчики</h4>",
-            '<table bordered striped compact>',
-            "<tr><th>Датчик</th><th>Температура</th><th>Влажность</th></tr>",
-        ]
+        lines.append("<h4>🌡️ Датчики помещений</h4>")
+        lines.append('<table bordered striped compact>')
+        lines.append(
+            "<tr><th>Помещение</th><th>🌡 Темп</th><th>💧 Влажность</th><th>Статус</th></tr>"
+        )
 
-        for s in sensor_items:
-            raw_name = s["name"]
-            entity_data = s.get("entity")
-            clean_name = raw_name.replace("Т в ", "").replace("Т ", "").strip().capitalize()
-
-            temp_str = "—"
-            hum_str = "—"
-
-            if isinstance(entity_data, dict):
-                temp_entity = entity_data.get("temperature")
-                hum_entity = entity_data.get("humidity")
-                temp_val = app.get_state(temp_entity) if temp_entity else None
-                hum_val = app.get_state(hum_entity) if hum_entity else None
-                if temp_val is not None:
-                    temp_str = f"🌡️ {temp_val}°C"
-                if hum_val is not None:
-                    hum_str = f"💧 {hum_val}%"
-
-            elif isinstance(entity_data, list):
-                for ent in entity_data:
-                    if isinstance(ent, str):
-                        val = app.get_state(ent)
-                        if val is not None:
-                            if "temp" in ent or "temperatura" in ent:
-                                temp_str = f"🌡️ {val}°C"
-                            elif "vlag" in ent or "vlazhnost" in ent or "hum" in ent:
-                                hum_str = f"💧 {val}%"
-
-            elif isinstance(entity_data, str):
-                val = app.get_state(entity_data)
-                temp_str = str(val) if val is not None else "нет данных"
-
-            sensor_lines.append(
-                f"<tr><td>{escape(clean_name)}</td>"
+        for sensor in sensor_items:
+            clean_name, temp_val, hum_val, fallback_val = _extract_climate_sensor(app, sensor)
+            temp_str = (
+                f"{escape(str(temp_val))}°C"
+                if temp_val is not None
+                else (escape(fallback_val) if fallback_val else "—")
+            )
+            hum_str = f"{escape(str(hum_val))}%" if hum_val is not None else "—"
+            badge = _climate_comfort_badge(temp_val, hum_val)
+            lines.append(
+                f"<tr><td><b>{escape(clean_name)}</b></td>"
                 f"<td align=\"center\">{temp_str}</td>"
-                f"<td align=\"center\">{hum_str}</td></tr>"
+                f"<td align=\"center\">{hum_str}</td>"
+                f"<td align=\"center\">{escape(badge)}</td></tr>"
             )
 
-        sensor_lines.append("</table>")
+        lines.append("</table>")
+    elif not device_list:
+        lines.append("<p>Нет устройств и датчиков климата</p>")
 
-        # Вставляем датчики перед последней кнопкой "Назад"
-        parts = html.rsplit("<tg-button-row", 1)
-        html = parts[0] + "\n".join(sensor_lines) + "\n<tg-button-row" + parts[1]
-
-    return html
+    lines.append(_btn_row([_btn("⬅️ Назад", "/back")], align="center"))
+    return "\n".join(lines)
 
 
 # ───────────── Погода ─────────────
 
 def render_weather_menu(app, title, device_list):
-    """Rich HTML для погодного меню."""
+    """Rich HTML для погодного меню со сводкой и таблицей показателей."""
     clean_title = title.replace("*", "").replace("\n\n", "\n").strip()
     lines = [f"<h3>{escape(clean_title)}</h3>"]
 
+    if not device_list:
+        lines.append("<p>Нет данных о погоде</p>")
+        lines.append(_btn_row([_btn("⬅️ Назад", "/back")], align="center"))
+        return "\n".join(lines)
+
+    for _name, entity in device_list:
+        if entity.lower().startswith("weather."):
+            state = app.get_state(entity)
+            if state is not None:
+                summary = _sensor_value(app, _name, entity, state)
+                lines.append(f"<blockquote><b>Сейчас:</b> {escape(summary)}</blockquote>")
+            break
+
+    lines.append('<table bordered striped compact>')
+    lines.append("<tr><th>Показатель</th><th>Значение</th></tr>")
     for name, entity in device_list:
         state = app.get_state(entity)
         value = _sensor_value(app, name, entity, state)
-        lines.append(f"<p><b>{escape(name)}:</b> {escape(value)}</p>")
+        lines.append(
+            f"<tr><td><b>{escape(name)}</b></td>"
+            f"<td align=\"center\">{escape(value)}</td></tr>"
+        )
+    lines.append("</table>")
 
     lines.append(_btn_row([_btn("⬅️ Назад", "/back")], align="center"))
     return "\n".join(lines)
@@ -252,11 +507,36 @@ def render_ac_menu(name, state, current_temp, target_temp, fan_mode,
     fan_text = FAN_MODES.get(str(fan_mode).lower(), str(fan_mode)) if fan_mode else "—"
 
     lines = [f"<h3>⚙️ {escape(name)}</h3>"]
-
-    temp_info = ""
+    lines.append('<table bordered compact>')
+    lines.append("<tr><th>Параметр</th><th>Значение</th></tr>")
+    lines.append(
+        f"<tr><td><b>Состояние</b></td>"
+        f"<td align=\"center\">{status_icon} {escape(mode_text)}</td></tr>"
+    )
     if current_temp is not None:
-        temp_info += f" | В комнате: {current_temp}°C"
-    lines.append(f"<p>{status_icon} {mode_text}{temp_info}</p>")
+        lines.append(
+            f"<tr><td><b>В комнате</b></td>"
+            f"<td align=\"center\">🌡 {escape(str(current_temp))}°C</td></tr>"
+        )
+    if target_temp is not None:
+        lines.append(
+            f"<tr><td><b>Цель</b></td>"
+            f"<td align=\"center\">🎯 {escape(str(target_temp))}°C</td></tr>"
+        )
+    lines.append(
+        f"<tr><td><b>Вентилятор</b></td>"
+        f"<td align=\"center\">💨 {escape(fan_text)}</td></tr>"
+    )
+    if breather_state is not None:
+        br_on = breather_state == "on"
+        br_mode = str(breather_mode).lower() if breather_mode else ""
+        br_speed = FAN_MODES.get(br_mode, br_mode) if br_mode else ""
+        br_label = f"{'🟢 Вкл' if br_on else '⚫ Выкл'} {br_speed}".strip()
+        lines.append(
+            f"<tr><td><b>Бризер</b></td>"
+            f"<td align=\"center\">{escape(br_label)}</td></tr>"
+        )
+    lines.append("</table>")
 
     if sub_menu == "modes":
         lines.append("<h4>Выбери режим:</h4>")
@@ -283,11 +563,7 @@ def render_ac_menu(name, state, current_temp, target_temp, fan_mode,
     if sub_menu == "breather":
         breather_on = breather_state == "on"
         br_mode = str(breather_mode).lower() if breather_mode else ""
-        lines.append("<h4>🍃 Бризер</h4>")
-        if breather_state:
-            br_status = "Вкл" if breather_on else "Выкл"
-            br_speed = FAN_MODES.get(br_mode, br_mode)
-            lines.append(f"<p>Статус: {br_status} {br_speed}</p>")
+        lines.append("<h4>🍃 Управление бризером</h4>")
         lines.append(_btn_row([
             _btn("🍃 Вкл", f"/ac:breather:{entity_id}:on", "success" if breather_on else None),
             _btn("🛑 Выкл", f"/ac:breather:{entity_id}:off", "danger" if not breather_on else None),
@@ -321,11 +597,11 @@ def render_ac_menu(name, state, current_temp, target_temp, fan_mode,
         power_btn = _btn("🟢 Включить", f"/ac:toggle:{entity_id}:on", "success")
 
     lines.append(_btn_row([
-        _btn("⚙️ Режимы ▸", f"/menu:ac_modes:{entity_id}"),
+        _btn("⚙️ Режимы ▸", f"/menu:ac_modes:{entity_id}", "primary"),
         power_btn,
     ], align="center"))
 
-    lines.append(f"<p>Вентилятор: {escape(fan_text)}</p>")
+    lines.append("<h4>💨 Скорость вентилятора</h4>")
     lines.append(_btn_row([
         _btn("💨 Авт", f"/ac:fan:{entity_id}:auto",
              "primary" if str(fan_mode).lower() == "auto" else None),
@@ -338,7 +614,8 @@ def render_ac_menu(name, state, current_temp, target_temp, fan_mode,
     ], align="center"))
 
     lines.append(_btn_row([
-        _btn("🍃 Бризер ▸", f"/menu:ac_breather:{entity_id}"),
+        _btn("🍃 Бризер ▸", f"/menu:ac_breather:{entity_id}",
+             "primary" if breather_state == "on" else None),
     ], align="center"))
 
     lines.append(_btn_row([
@@ -358,24 +635,42 @@ def _timer_value_text(minutes, is_custom):
 
 
 def render_timers_menu(overview):
-    """Rich HTML для списка таймеров света."""
+    """Rich HTML для списка таймеров света: таблица + 2-колоночная сетка комнат."""
     lines = [
         "<h3>⏱ Таймеры света</h3>",
-        "<p>Уведомление приходит, если свет горит дольше таймера. Выбери комнату для настройки.</p>",
+        "<blockquote>Уведомление придёт, если свет горит дольше заданного лимита.</blockquote>",
     ]
 
     if not overview:
+        lines.append("<p>Нет настроенных светильников.</p>")
         lines.append(_btn_row([_btn("⬅️ Назад", "/back")], align="center"))
         return "\n".join(lines)
 
+    lines.append('<table bordered striped compact>')
+    lines.append("<tr><th>Комната</th><th>Свет</th><th>Таймер</th></tr>")
+    room_buttons = []
     for name, entity, minutes, is_on, is_custom in overview:
         icon = "🟢" if is_on else "⚫"
+        light_cell = "🟢 горит" if is_on else "⚫ выкл"
         timer_text = _timer_value_text(minutes, is_custom)
-        token = devices.entity_token(entity)
-        lines.append(_btn_row([
-            _btn(f"{icon} {name} · {timer_text}", f"/timer:open:{token}"),
-        ]))
+        lines.append(
+            f"<tr><td><b>{escape(name)}</b></td>"
+            f"<td align=\"center\">{light_cell}</td>"
+            f"<td align=\"center\">{escape(timer_text)}</td></tr>"
+        )
 
+        short_timer = f"{minutes}м" if minutes else "выкл"
+        token = devices.entity_token(entity)
+        room_buttons.append(
+            _btn(
+                f"{icon} {name} · {short_timer}",
+                f"/timer:open:{token}",
+                style="success" if is_on else None,
+            )
+        )
+    lines.append("</table>")
+
+    lines.extend(_paired_btn_rows(room_buttons, align="center"))
     lines.append(_btn_row([_btn("⬅️ Назад", "/back")], align="center"))
     return "\n".join(lines)
 
@@ -389,8 +684,23 @@ def render_timer_edit_menu(name, entity, minutes, default_minutes, is_on):
     current_val = "выключен" if not minutes else f"{minutes} мин"
     default_val = "не задан" if not default_minutes else f"{default_minutes} мин"
     light_status = "🟢 горит" if is_on else "⚫ выключен"
-    lines.append(f"<p>Текущее значение: <b>{current_val}</b></p>")
-    lines.append(f"<p>Из config: {default_val} | Свет: {light_status}</p>")
+    limits = f"{TIMER_CONFIG['min_minutes']}–{TIMER_CONFIG['max_minutes']} мин"
+
+    lines.append('<table bordered compact>')
+    lines.append("<tr><th>Параметр</th><th>Значение</th></tr>")
+    lines.append(
+        f"<tr><td><b>Свет сейчас</b></td><td align=\"center\">{light_status}</td></tr>"
+    )
+    lines.append(
+        f"<tr><td><b>Текущий лимит</b></td><td align=\"center\"><b>{escape(current_val)}</b></td></tr>"
+    )
+    lines.append(
+        f"<tr><td><b>По умолчанию</b></td><td align=\"center\">{escape(default_val)}</td></tr>"
+    )
+    lines.append(
+        f"<tr><td><b>Диапазон</b></td><td align=\"center\">{escape(limits)}</td></tr>"
+    )
+    lines.append("</table>")
 
     step_btns = [
         _btn(f"{'➖' if step < 0 else '➕'} {abs(step)}", f"/timer:adjust:{token}:{step}")
@@ -415,14 +725,54 @@ def render_timer_edit_menu(name, entity, minutes, default_minutes, is_on):
         _btn("♻️ По умолчанию", f"/timer:reset:{token}"),
     ], align="center"))
 
-    limits = f"Допустимо {TIMER_CONFIG['min_minutes']}–{TIMER_CONFIG['max_minutes']} мин."
-    lines.append(f"<p>{limits}</p>")
-
     lines.append(_btn_row([
         _btn("⬅️ К таймерам", "/menu:timers"),
         _btn("🏠 Главная", "/back"),
     ], align="center"))
 
+    return "\n".join(lines)
+
+
+# ───────────── Уведомления о свете ─────────────
+
+def render_light_notification_html(entities_with_minutes, callback_data, is_group=False):
+    """Rich HTML карточка уведомления о долго горящем свете."""
+    items = list(entities_with_minutes or [])
+    group_mode = bool(is_group or len(items) > 1)
+
+    if not group_mode and len(items) == 1:
+        name, minutes = items[0]
+        time_label = f"{minutes} мин" if minutes is not None else "дольше лимита"
+        lines = [
+            "<h3>💡 Напоминание о свете</h3>",
+            f"<blockquote>Свет в помещении <b>{escape(str(name))}</b> горит уже <b>{escape(time_label)}</b>.</blockquote>",
+            '<table bordered compact>',
+            "<tr><th>Комната</th><th>Время</th><th>Статус</th></tr>",
+            (
+                f"<tr><td><b>{escape(str(name))}</b></td>"
+                f"<td align=\"center\">⏱ {escape(time_label)}</td>"
+                f"<td align=\"center\">🟡 Вкл</td></tr>"
+            ),
+            "</table>",
+            _btn_row([_btn("💤 Выключить свет", callback_data, style="danger")], align="center"),
+        ]
+        return "\n".join(lines)
+
+    lines = [
+        f"<h3>💡 Долго горит свет ({len(items)} комн.)</h3>",
+        "<blockquote>Сразу в нескольких комнатах превышено время работы освещения.</blockquote>",
+        '<table bordered striped compact>',
+        "<tr><th>Комната</th><th>Горит</th><th>Статус</th></tr>",
+    ]
+    for name, minutes in items:
+        time_label = f"⏱ {minutes} мин" if minutes is not None else "⏱ лимит"
+        lines.append(
+            f"<tr><td><b>{escape(str(name))}</b></td>"
+            f"<td align=\"center\">{escape(time_label)}</td>"
+            f"<td align=\"center\">🟡 Вкл</td></tr>"
+        )
+    lines.append("</table>")
+    lines.append(_btn_row([_btn("💤 Выключить всё", callback_data, style="danger")], align="center"))
     return "\n".join(lines)
 
 

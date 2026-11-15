@@ -2,6 +2,7 @@ from datetime import datetime
 
 from config import LIGHT_MONITOR_CONFIG, TIMER_CONFIG
 from core import devices
+from ui import rich_views
 
 
 class LightMonitor:
@@ -281,14 +282,66 @@ class LightMonitor:
         else:
             self._send_individual_notification(entity)
 
+    def _entity_burn_minutes(self, entity):
+        """Реальное время горения или fallback к лимиту таймера (в минутах)."""
+        return (
+            int(self._seconds_since_on(entity) // 60)
+            or self.timer_minutes(entity)
+            or self.default_timer_minutes(entity)
+        )
+
+    def _notification_rich_html(self, entities, callback_data):
+        """Rich HTML для уведомления о свете по списку сущностей и callback."""
+        entities_with_minutes = [
+            (devices.name_of(e), self._entity_burn_minutes(e))
+            for e in entities
+        ]
+        return rich_views.render_light_notification_html(
+            entities_with_minutes,
+            callback_data=callback_data,
+            is_group=(len(entities) > 1),
+        )
+
+    def _deliver_notification(self, entities):
+        """Отправляет уведомление с Rich HTML и фолбеком для тестовых заглушек."""
+        text, keyboard = self._notification_content(entities)
+        rich_html = self._notification_rich_html(entities, keyboard[0][0][1])
+        try:
+            return self.telegram.send_notification(
+                text=text,
+                inline_keyboard=keyboard,
+                rich_html=rich_html,
+            )
+        except TypeError:
+            return self.telegram.send_notification(
+                text=text,
+                inline_keyboard=keyboard,
+            )
+
+    def _update_notification_message(self, message_id, entities, text, keyboard):
+        """Редактирует уведомление с Rich HTML и фолбеком для тестовых заглушек."""
+        rich_html = self._notification_rich_html(entities, keyboard[0][0][1])
+        try:
+            return self.telegram.edit_notification(
+                int(message_id),
+                text,
+                inline_keyboard=keyboard,
+                rich_html=rich_html,
+            )
+        except TypeError:
+            return self.telegram.edit_notification(
+                int(message_id),
+                text,
+                inline_keyboard=keyboard,
+            )
+
     def _notification_content(self, entities):
         """Текст и клавиатура уведомления для набора сущностей."""
         if len(entities) == 1:
             entity = entities[0]
             # Реальное время горения, а не значение таймера: после рестарта
             # приложения уведомление может прийти позже установленного лимита
-            minutes = int(self._seconds_since_on(entity) // 60) or \
-                self.timer_minutes(entity) or self.default_timer_minutes(entity)
+            minutes = self._entity_burn_minutes(entity)
             text = (f"💡 Свет в {devices.name_of(entity)} горит уже {minutes} минут!"
                     f"\n\nВыключить?")
             keyboard = [[("Выключить", f"/turn_off:{entity}")]]
@@ -306,8 +359,7 @@ class LightMonitor:
             self.app.log(f"[SKIP] Notification for {entity} already exists (msg {existing}), skipping")
             return
 
-        text, keyboard = self._notification_content([entity])
-        message_id = self.telegram.send_notification(text=text, inline_keyboard=keyboard)
+        message_id = self._deliver_notification([entity])
         if message_id:
             self.notifications[str(message_id)] = [entity]
             self._save_notifications()
@@ -321,8 +373,7 @@ class LightMonitor:
         for entity in list(entities):
             self._detach_entity(entity, refresh=False, keep_pending=True)
 
-        text, keyboard = self._notification_content(entities)
-        message_id = self.telegram.send_notification(text=text, inline_keyboard=keyboard)
+        message_id = self._deliver_notification(entities)
         if message_id:
             self.notifications[str(message_id)] = list(entities)
             self._save_notifications()
@@ -378,7 +429,7 @@ class LightMonitor:
             self._save_notifications()
 
             if refresh:
-                self.telegram.edit_notification(int(message_id), text, inline_keyboard=keyboard)
+                self._update_notification_message(message_id, remaining, text, keyboard)
 
     def reconcile(self, kwargs=None):
         """
@@ -404,7 +455,7 @@ class LightMonitor:
             if still_on != entities:
                 self.notifications[message_id] = still_on
                 text, keyboard = self._notification_content(still_on)
-                self.telegram.edit_notification(int(message_id), text, inline_keyboard=keyboard)
+                self._update_notification_message(message_id, still_on, text, keyboard)
                 self.app.log(f"Reconcile: notification {message_id} narrowed to {still_on}")
 
         # 1b. Если одновременно висит несколько живых уведомлений — объединяем их в одно

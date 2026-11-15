@@ -630,5 +630,290 @@ class ConfigExampleTestCase(unittest.TestCase):
         self.assertTrue(any(d.get("timer_minutes") for d in lights))
 
 
+class RichUIDesignTestCase(unittest.TestCase):
+    def _project_root(self):
+        return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    def test_ui_customization_files_exist(self):
+        root = self._project_root()
+        skill_path = os.path.join(root, ".agents", "skills", "telegram-rich-ui", "SKILL.md")
+        rule_path = os.path.join(root, "ui", "AGENTS.md")
+        agent_path = os.path.join(root, ".agents", "agents", "telegram-ui-designer.md")
+
+        for path in (skill_path, rule_path, agent_path):
+            self.assertTrue(os.path.isfile(path), f"Missing customization file: {path}")
+
+        with open(skill_path, "r", encoding="utf-8") as f:
+            skill_text = f.read()
+        self.assertTrue(skill_text.startswith("---"))
+        self.assertIn("name: telegram-rich-ui", skill_text)
+        self.assertIn("description:", skill_text)
+
+        with open(agent_path, "r", encoding="utf-8") as f:
+            agent_text = f.read()
+        self.assertTrue(agent_text.startswith("---"))
+        self.assertIn("name: telegram-ui-designer", agent_text)
+
+        with open(rule_path, "r", encoding="utf-8") as f:
+            rule_text = f.read()
+        self.assertFalse(rule_text.lstrip().startswith("---"))
+        self.assertIn("telegram-rich-ui", rule_text)
+
+    def test_main_menu_live_dashboard_and_night_mode_banner(self):
+        import tempfile
+        from unittest.mock import MagicMock
+        from core.store import Store
+        from services.automations import Automations
+        from services.menu_manager import MenuManager
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app = FakeApp()
+            store = Store(app, path=os.path.join(tmpdir, "state.json"))
+            lights = devices.controllable("lights")
+            if lights:
+                first_entity = lights[0][1]
+                app.set_state_value(first_entity, "on")
+                app.set_last_changed(first_entity, 12)
+
+            flight_monitor = MagicMock()
+            flight_monitor.status_summary.return_value = {
+                "enabled": True,
+                "origins": ["MOW"],
+                "destinations": ["SGN"],
+                "check_time": "09:00",
+                "last_results": [{"price": 45200, "origin": "MOW", "destination": "SGN"}],
+            }
+            light_monitor = MagicMock()
+            light_monitor.active_timers = {"light.x": "h1"}
+            light_monitor.notifications = {}
+
+            tg = FakeTelegram(store)
+            captured = []
+            orig_render = tg.render_message
+
+            def spy_render(**kwargs):
+                captured.append(kwargs)
+                return orig_render(**kwargs)
+
+            tg.render_message = spy_render
+            menu = MenuManager(app, tg, light_monitor=light_monitor, flight_monitor=flight_monitor)
+            menu.show_main_menu()
+
+            rich_html = captured[-1]["rich_html"]
+            self.assertIn("<h3>🏠 Умный дом · Панель управления</h3>", rich_html)
+            self.assertIn('<table bordered compact>', rich_html)
+            self.assertIn("💡 Свет", rich_html)
+            self.assertIn("✈️ Билеты", rich_html)
+            self.assertIn("45200", rich_html)
+            self.assertIn('<tg-button-row align="center">', rich_html)
+            self.assertIn('style="primary"', rich_html)
+            self.assertIn('style="danger"', rich_html)
+
+            automations = Automations(app, tg, menu)
+            automations.activate_night_mode()
+            night_html = captured[-1]["rich_html"]
+            self.assertIn("<blockquote>", night_html)
+            self.assertIn("Ночной режим активирован", night_html)
+
+    def test_device_menu_summary_two_col_grid_and_escaping(self):
+        from ui import rich_views
+
+        app = FakeApp()
+        lights = devices.controllable("lights")
+        first_name, first_entity = lights[0]
+        app.set_state_value(first_entity, "on")
+        app.set_last_changed(first_entity, 15)
+
+        html_out = rich_views.render_device_menu(
+            app,
+            "💡 *Освещение*",
+            "lights",
+            [(f"{first_name} <script>&", first_entity)] + lights[1:3],
+        )
+        self.assertIn("<h3>💡 Освещение</h3>", html_out)
+        self.assertIn('<table bordered compact>', html_out)
+        self.assertIn("Работают сейчас", html_out)
+        self.assertIn("&lt;script&gt;&amp;", html_out)
+        self.assertNotIn("<script>", html_out)
+        self.assertIn("· 15м", html_out)
+        self.assertIn('style="success"', html_out)
+        self.assertIn('style="danger"', html_out)
+        self.assertIn('<tg-button-row align="center">', html_out)
+
+    def test_climate_weather_ac_and_timers_rich_tables(self):
+        from ui import rich_views
+
+        app = FakeApp()
+        app.set_state_value("climate.ac", "cool")
+        app.set_state_value("sensor.room1_t", "22.5")
+        app.set_state_value("sensor.room1_h", "45")
+        app.set_state_value("sensor.room2_t", "29.0")
+        app.set_state_value("sensor.room2_h", "20")
+        app.set_state_value("sensor.room3_t", "17.0")
+        app.set_state_value("sensor.room3_h", "75")
+
+        climate_html = rich_views.render_climate_menu(
+            app,
+            "🌡️ *Климат*",
+            [("Кондиционер", "climate.ac")],
+            [
+                {"name": "Т в Гостиной", "entity": {"temperature": "sensor.room1_t", "humidity": "sensor.room1_h"}},
+                {"name": "Т в Кухне", "entity": {"temperature": "sensor.room2_t", "humidity": "sensor.room2_h"}},
+                {"name": "Т в Подвале", "entity": {"temperature": "sensor.room3_t", "humidity": "sensor.room3_h"}},
+            ],
+        )
+        self.assertIn('<table bordered striped compact>', climate_html)
+        self.assertIn("<th>Помещение</th><th>🌡 Темп</th><th>💧 Влажность</th><th>Статус</th>", climate_html)
+        self.assertIn("✅ Комфорт", climate_html)
+        self.assertIn("🔥 Жарко", climate_html)
+        self.assertIn("🌵 Сухо", climate_html)
+        self.assertIn("🥶 Прохладно", climate_html)
+        self.assertIn("💦 Сыро", climate_html)
+
+        app.set_state_value("weather.home", "sunny")
+        weather_html = rich_views.render_weather_menu(
+            app,
+            "🌤️ *Погода*",
+            [("На улице", "weather.home"), ("Восход", "sensor.sun_rising")],
+        )
+        self.assertIn("<blockquote><b>Сейчас:</b>", weather_html)
+        self.assertIn('<table bordered striped compact>', weather_html)
+
+        ac_html = rich_views.render_ac_menu(
+            "Кондиционер", "cool", 24, 21, "auto", "climate.ac",
+            breather_state="on", breather_mode="level3",
+        )
+        self.assertIn('<table bordered compact>', ac_html)
+        self.assertIn("🎯 21°C", ac_html)
+        self.assertIn("💨 Скорость вентилятора", ac_html)
+
+        overview = [
+            ("Кухня", devices.controllable("lights")[0][1], 15, True, False),
+            ("Спальня", devices.controllable("lights")[1][1], 0, False, True),
+        ]
+        timers_html = rich_views.render_timers_menu(overview)
+        self.assertIn("<blockquote>", timers_html)
+        self.assertIn('<table bordered striped compact>', timers_html)
+        self.assertIn('<tg-button-row align="center">', timers_html)
+
+        timer_edit_html = rich_views.render_timer_edit_menu(
+            "Кухня", overview[0][1], 15, 30, True
+        )
+        self.assertIn('<table bordered compact>', timer_edit_html)
+        self.assertIn("Текущий лимит", timer_edit_html)
+
+    def test_light_notification_rich_html_and_wiring(self):
+        import tempfile
+        from unittest.mock import patch
+        from core.store import Store
+        from core.telegram_api import TelegramAPI
+        from services.light_monitor import LightMonitor
+        from ui import rich_views
+
+        single_html = rich_views.render_light_notification_html(
+            [("Кухня", 42)], "/turn_off:light.kitchen", is_group=False
+        )
+        self.assertIn("<h3>💡 Напоминание о свете</h3>", single_html)
+        self.assertIn('<table bordered compact>', single_html)
+        self.assertIn("42 мин", single_html)
+        self.assertIn('style="danger"', single_html)
+
+        group_html = rich_views.render_light_notification_html(
+            [("Кухня", 42), ("Спальня", 18)], "/turn_off_group:0", is_group=True
+        )
+        self.assertIn("<h3>💡 Долго горит свет (2 комн.)</h3>", group_html)
+        self.assertIn('<table bordered striped compact>', group_html)
+        self.assertIn("💤 Выключить всё", group_html)
+
+        class RichSpyTelegram:
+            def __init__(self):
+                self.store = None
+                self.sent_calls = []
+                self.edited_calls = []
+                self._next_id = 100
+
+            def send_notification(self, text, inline_keyboard=None, parse_mode="html", rich_html=None):
+                self._next_id += 1
+                self.sent_calls.append({"id": self._next_id, "text": text, "rich_html": rich_html})
+                return self._next_id
+
+            def edit_notification(self, message_id, text, inline_keyboard=None, parse_mode="html", rich_html=None):
+                self.edited_calls.append({"id": message_id, "text": text, "rich_html": rich_html})
+                return True
+
+            def delete_notification(self, message_id):
+                return True
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app = FakeApp()
+            store = Store(app, path=os.path.join(tmpdir, "state.json"))
+            spy_tg = RichSpyTelegram()
+            spy_tg.store = store
+            monitor = LightMonitor(app, spy_tg, store=store)
+
+            lights = [d["entity"] for d in devices.lights()]
+            app.set_state_value(lights[0], "on")
+            app.set_last_changed(lights[0], 600)
+            monitor.light_state_changed(lights[0], "state", "off", "on", {})
+            for handle, (cb, _delay, kwargs) in list(app.timers.items()):
+                app.timers.pop(handle, None)
+                cb(kwargs)
+
+            self.assertEqual(len(spy_tg.sent_calls), 1)
+            self.assertIn("<h3>💡 Напоминание о свете</h3>", spy_tg.sent_calls[0]["rich_html"])
+
+            if len(lights) >= 2:
+                app.set_state_value(lights[1], "on")
+                app.set_last_changed(lights[1], 600)
+                monitor.light_state_changed(lights[1], "state", "off", "on", {})
+                for handle, (cb, _delay, kwargs) in list(app.timers.items()):
+                    app.timers.pop(handle, None)
+                    cb(kwargs)
+                self.assertIn("Долго горит свет (2 комн.)", spy_tg.sent_calls[-1]["rich_html"])
+
+                app.set_state_value(lights[0], "off")
+                monitor.light_state_changed(lights[0], "state", "on", "off", {})
+                self.assertTrue(spy_tg.edited_calls)
+                self.assertIn("<h3>💡 Напоминание о свете</h3>", spy_tg.edited_calls[-1]["rich_html"])
+
+            # Real TelegramAPI.edit_notification delegates rich_html to _edit_rich_message
+            api = TelegramAPI(app, store=store)
+            api.bot_token = "tok"
+            api.chat_id = "123"
+            with patch.object(api, "_edit_rich_message", return_value=True) as mock_edit:
+                ok = api.edit_notification(55, "plain", rich_html="<h3>Alert</h3>")
+            self.assertTrue(ok)
+            mock_edit.assert_called_once()
+            self.assertEqual(mock_edit.call_args.kwargs["rich_html"], "<h3>Alert</h3>")
+
+    def test_all_redesigned_callbacks_fit_64_bytes(self):
+        import re
+        from html import unescape
+        from config import CATEGORIES
+        from ui import rich_views
+
+        app = FakeApp()
+        lights = devices.controllable("lights")
+        ac_ent = next(
+            (d for d in devices.by_type("climate")
+             if isinstance(d.get("entity"), str) and d["entity"].startswith("climate.")),
+            None,
+        )
+        screens = [
+            rich_views.render_main_menu(CATEGORIES, ac_device=ac_ent, app=app),
+            rich_views.render_device_menu(app, "Свет", "lights", lights),
+            rich_views.render_climate_menu(app, "Климат", devices.controllable("climate"), []),
+            rich_views.render_weather_menu(app, "Погода", []),
+            rich_views.render_ac_menu("AC", "cool", 23, 21, "auto", "climate.ac"),
+            rich_views.render_timers_menu([(n, e, 15, True, False) for n, e in lights[:3]]),
+            rich_views.render_timer_edit_menu("Light", lights[0][1], 15, 30, True),
+            rich_views.render_light_notification_html([("Light", 20)], f"/turn_off:{lights[0][1]}"),
+        ]
+        for html_doc in screens:
+            for raw_cb in re.findall(r'data="([^"]+)"', html_doc):
+                cb = unescape(raw_cb)
+                self.assertLessEqual(len(cb.encode("utf-8")), 64, cb)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -306,19 +306,27 @@ class MenuManager:
 
     # ───────────── Навигация ─────────────
 
-    def show_main_menu(self):
-        """Показывает главное меню"""
-        self.current_menu = None
-
-        # Находим кондиционер для прямой кнопки в главном меню
+    def build_main_menu_rich_html(self, banner_html=None):
+        """Собирает Rich HTML главного экрана с живой телеметрией и опциональным баннером."""
         ac_device = next(
             (d for d in devices.by_type("climate")
              if isinstance(d.get("entity"), str) and d["entity"].startswith("climate.")),
             None
         )
+        return rich_views.render_main_menu(
+            CATEGORIES,
+            ac_device=ac_device,
+            app=self.app,
+            light_monitor=self.light_monitor,
+            flight_monitor=self.flight_monitor,
+            banner_html=banner_html,
+        )
 
-        # Rich HTML с встроенными кнопками
-        rich_html = rich_views.render_main_menu(CATEGORIES, ac_device=ac_device)
+    def show_main_menu(self, banner_html=None):
+        """Показывает главное меню"""
+        self.current_menu = None
+
+        rich_html = self.build_main_menu_rich_html(banner_html=banner_html)
 
         # Fallback: блоки + inline keyboard
         blocks = [build_rich_section_heading("🏠 Умный дом"), build_rich_paragraph("Выбери раздел:")]
