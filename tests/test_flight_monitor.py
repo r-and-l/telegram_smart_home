@@ -374,7 +374,7 @@ class TestFlightMonitor(unittest.TestCase):
         with patch.object(urllib.request, "urlopen", side_effect=OSError("timeout")):
             api.render_message(text="<b>Fallback</b>", inline_keyboard=[[("OK", "/ok")]], rich_html="<h3>Rich</h3>")
             self.assertTrue(
-                any(call[0] == "telegram_bot/edit_message" for call in self.app.service_calls)
+                any(call[0] == "telegram_bot/edit_message" for call in self.app.services_called)
             )
 
 
