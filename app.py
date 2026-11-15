@@ -3,7 +3,7 @@ import appdaemon.plugins.hass.hassapi as hass
 import sys
 import importlib
 
-# Динамическая перезагрузка всех подмодулей проекта при сохранении app.py.
+# Динамическая перезагрузка всех подмодулей проекта при обновлении кода.
 # config идёт первым: core.devices строит индексы по DEVICES на импорте,
 # поэтому обновлённый конфиг должен быть в силе до его перезагрузки.
 _project_modules = [
