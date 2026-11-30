@@ -604,6 +604,10 @@ class TestFlightMonitor(unittest.TestCase):
             '<link>https://vandrouki.ru/vietnam-sale/</link>'
             '<description>Прямые рейсы в Нячанг и Хошимин</description>'
             '<pubDate>Mon, 30 Nov 2026 18:00:00 +0000</pubDate></item>'
+            '<item><title>Прямые рейсы из Петербурга в Ижевск за 2000 руб</title>'
+            '<link>https://vandrouki.ru/izhevsk/</link>'
+            '<description>Дешёвые билеты в Ижевск</description>'
+            '<pubDate>Mon, 30 Nov 2026 16:00:00 +0000</pubDate></item>'
             '</channel></rss>'
         )
         sample_tg = (
@@ -627,6 +631,7 @@ class TestFlightMonitor(unittest.TestCase):
             "telegram_channels": ["samokatus"],
         })
         fm = FlightMonitor(self.app, self.tg, store=self.store, deals_fetcher=fetcher)
+        self.assertTrue(fm.deals_only_my_routes)  # По умолчанию только своё направление
         fm.set_origins(["MOW"])
         fm.set_destinations(["SGN", "CXR"])
 
@@ -634,7 +639,9 @@ class TestFlightMonitor(unittest.TestCase):
             with patch.object(fm, "get_token", return_value="tok"):
                 deals = fm.run_deals_check(send_alert=True, async_run=False)
 
+        # Ижевск должен быть полностью отфильтрован, остаются только 3 акции по Вьетнаму
         self.assertEqual(len(deals), 3)
+        self.assertFalse(any("Ижевск" in d.get("title", "") for d in deals))
         self.assertTrue(any(d.get("promo_code") == "VIET2027" for d in deals))
         self.assertTrue(all(d.get("matches_route") for d in deals))
         self.assertEqual(len(self.tg.notifications), 1)
@@ -657,12 +664,13 @@ class TestFlightMonitor(unittest.TestCase):
         router.inline_callback("telegram_callback", {"command": "/menu:flights_deals", "chat_id": 12345}, {})
         self.assertEqual(mm.current_menu, "flights_deals")
         deals_html = render_flights_menu(fm.status_summary(), sub_menu="deals")
-        self.assertIn("🔥 Скидки, акции и новости распродаж", deals_html)
+        self.assertIn("🔥 Скидки по направлению:", deals_html)
         self.assertIn("<table bordered striped compact>", deals_html)
         self.assertIn("VIET2027", deals_html)
 
-        router.inline_callback("telegram_callback", {"command": "/flights:deals_filter", "chat_id": 12345}, {})
-        self.assertTrue(fm.deals_only_my_routes)
+        with patch.object(fm, "run_deals_check"):
+            router.inline_callback("telegram_callback", {"command": "/flights:deals_filter", "chat_id": 12345}, {})
+        self.assertFalse(fm.deals_only_my_routes)
         router.inline_callback("telegram_callback", {"command": "/flights:deals_toggle", "chat_id": 12345}, {})
         self.assertFalse(fm.deals_enabled)
 

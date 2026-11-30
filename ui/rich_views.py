@@ -1298,12 +1298,15 @@ def render_flights_menu(summary, sub_menu=None):
 
     # ─── Подменю скидок, акций и новостей о распродажах ───
     if sub_menu == "deals":
-        only_my = bool(summary.get("deals_only_my_routes", False))
+        only_my = bool(summary.get("deals_only_my_routes", True))
         visible_deals = [
             d for d in deals_items
             if (not only_my or d.get("matches_route"))
         ]
-        lines.append("<h4>🔥 Скидки, акции и новости распродаж</h4>")
+        if only_my:
+            lines.append(f"<h4>🔥 Скидки по направлению: {escape(dest_label)}</h4>")
+        else:
+            lines.append("<h4>🔥 Все горящие скидки и акции</h4>")
 
         if summary.get("is_checking_deals"):
             lines.append("<blockquote>⏳ <b>Проверяю распродажи, RSS и Telegram-каналы…</b></blockquote>")

@@ -125,6 +125,7 @@ FLIGHT_CONFIG = {
     "check_mode": "hourly_smart",    # "daily" | "hourly_smart" (умные алерты при падении цены) | "hourly_always"
     "check_interval_hours": 1,       # Интервал почасовой проверки (1..12 ч)
     "deals_enabled": True,           # Автомониторинг скидок и распродаж каждый час
+    "deals_only_my_routes": True,    # Искать скидки строго по выбранным направлениям
     "enabled": True,                 # Включён ли автопоиск билетов
 }
 

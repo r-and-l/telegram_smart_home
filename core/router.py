@@ -353,6 +353,7 @@ class Router:
             target_menu = "flights_deals"
         elif payload == "deals_filter":
             self.flight_monitor.toggle_deals_only_my_routes()
+            self.flight_monitor.run_deals_check(send_alert=False, force_report=False, async_run=True)
             target_menu = "flights_deals"
         elif payload.startswith("mode:"):
             mode = payload.split(":", 1)[1]

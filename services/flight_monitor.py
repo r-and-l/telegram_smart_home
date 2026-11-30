@@ -138,7 +138,9 @@ class FlightMonitor:
         self.last_ai_verdict = saved.get("last_ai_verdict") or ""
 
         self.deals_enabled = bool(saved.get("deals_enabled", FLIGHT_CONFIG.get("deals_enabled", True)))
-        self.deals_only_my_routes = bool(saved.get("deals_only_my_routes", False))
+        self.deals_only_my_routes = bool(
+            saved.get("deals_only_my_routes", FLIGHT_CONFIG.get("deals_only_my_routes", True))
+        )
         self.deals_last_check = saved.get("deals_last_check")
         self.deals_last_check_ts = saved.get("deals_last_check_ts")
         self.deals_last_digest = saved.get("deals_last_digest") or ""
@@ -619,7 +621,7 @@ class FlightMonitor:
         self.check_mode = raw_mode if raw_mode in self._VALID_CHECK_MODES else "daily"
         self.check_interval_hours = max(1, min(12, int(FLIGHT_CONFIG.get("check_interval_hours", 1))))
         self.deals_enabled = bool(FLIGHT_CONFIG.get("deals_enabled", True))
-        self.deals_only_my_routes = False
+        self.deals_only_my_routes = bool(FLIGHT_CONFIG.get("deals_only_my_routes", True))
         self.max_price = int(FLIGHT_CONFIG.get("max_price", 60000))
         self.max_transfers = int(FLIGHT_CONFIG.get("max_transfers", 2))
         self.max_duration_hours = int(FLIGHT_CONFIG.get("max_duration_hours", 36))
@@ -971,8 +973,14 @@ class FlightMonitor:
                 origins=list(self.origins),
                 destinations=list(self.destinations),
                 currency=currency,
+                only_my_routes=self.deals_only_my_routes,
+                custom_airports=self.custom_airports,
             )
-            analyzed = self.llm.analyze_deals(raw_deals, self._route_context())
+            analyzed = self.llm.analyze_deals(
+                raw_deals,
+                self._route_context(),
+                only_my_routes=self.deals_only_my_routes,
+            )
             ranked = analyzed.get("items") or []
             digest = analyzed.get("digest") or ""
             provider_label = analyzed.get("provider") or self.llm.provider_label()

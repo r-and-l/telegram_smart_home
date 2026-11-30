@@ -223,21 +223,25 @@ class LLMClient:
 
     # ───────────── Анализ скидок и новостей ─────────────
 
-    def analyze_deals(self, deals, route_context):
+    def analyze_deals(self, deals, route_context, only_my_routes=False):
         """
-        Оценивает список скидок/новостей: отсеивает рекламу, выделяет совпадения
-        с маршрутом пользователя, извлекает промокоды и формирует короткий дайджест.
+        Оценивает список скидок/новостей: отсеивает рекламу и нецелевые направления,
+        выделяет совпадения с маршрутом пользователя, извлекает промокоды и формирует дайджест.
         """
         items = list(deals or [])
         if not items:
+            empty_msg = (
+                "По вашему направлению свежих акций и распродаж сейчас не найдено."
+                if only_my_routes else "Новых акций и распродаж пока не найдено."
+            )
             return {
-                "digest": "Новых акций и распродаж пока не найдено.",
+                "digest": empty_msg,
                 "items": [],
                 "used_llm": False,
                 "provider": self.provider_label(),
             }
 
-        heuristic = self._heuristic_analyze_deals(items, route_context)
+        heuristic = self._heuristic_analyze_deals(items, route_context, only_my_routes=only_my_routes)
         if not self.is_configured():
             return heuristic
 
@@ -252,15 +256,26 @@ class LLMClient:
             }
             for d in items[:18]
         ]
+        strict_rule = (
+            "ВАЖНО: пользователь включил строгий фильтр ТОЛЬКО по своему направлению "
+            "(user_route.destinations_labels и user_route.keywords). "
+            "Ставь matches_route=true ТОЛЬКО для билетов, распродаж и промокодов, которые "
+            "подходят для выбранных городов/стран назначения (или универсальных промокодов "
+            "авиакомпаний/агрегаторов, применимых к этому перелёту). "
+            "Любые другие города и страны (Ижевск, Ульяновск, Бари, Хургада, Бразилия и т.п.) "
+            "обязательно помечай matches_route=false и score<=3. "
+            if only_my_routes else ""
+        )
         system_prompt = (
             "Ты аналитик дешёвых авиабилетов и распродаж для русскоязычного путешественника. "
             "Отфильтруй рекламу, eSIM, отели без перелётов и шум. "
-            "Верни строго JSON формата: "
+            + strict_rule
+            + "Верни строго JSON формата: "
             '{"digest": "краткая сводка в 1-2 предложения на русском", '
             '"items": [{"id": "...", "score": 1..10, "matches_route": true/false, '
             '"summary": "суть предложения до 90 символов", "promo_code": ""}]}. '
             "Оценка 8-10 — реально выгодная скидка/ошибочный тариф/распродажа; "
-            "5-7 — интересное предложение; 1-3 — шум/реклама."
+            "5-7 — интересное предложение; 1-3 — шум/реклама/не то направление."
         )
         resp = self._call_json(
             system_prompt,
@@ -284,17 +299,18 @@ class LLMClient:
             if score < 4:
                 continue
             merged = by_id[deal_id]
+            ai_match = ai_item.get("matches_route")
+            merged["matches_route"] = bool(ai_match) if ai_match is not None else bool(merged.get("matches_route"))
+            if only_my_routes and not merged["matches_route"]:
+                continue
             merged["score"] = score
-            merged["matches_route"] = bool(
-                ai_item.get("matches_route") or merged.get("matches_route")
-            )
             if ai_item.get("summary"):
                 merged["summary"] = str(ai_item["summary"]).strip()[:140]
             if ai_item.get("promo_code"):
                 merged["promo_code"] = str(ai_item["promo_code"]).strip()[:32]
             ranked.append(merged)
 
-        if not ranked:
+        if not ranked and not only_my_routes:
             return heuristic
 
         ranked.sort(
@@ -312,7 +328,7 @@ class LLMClient:
             "provider": self.provider_label(),
         }
 
-    def _heuristic_analyze_deals(self, deals, route_context):
+    def _heuristic_analyze_deals(self, deals, route_context, only_my_routes=False):
         keywords = [
             str(k).lower()
             for k in (route_context.get("keywords") or [])
@@ -335,6 +351,8 @@ class LLMClient:
                     re.search(rf"(?<!\w){re.escape(kw)}", haystack)
                     for kw in keywords
                 )
+            if only_my_routes and not matched:
+                continue
             if matched:
                 score += 3
 
@@ -364,7 +382,13 @@ class LLMClient:
             )
         )
         matched_cnt = sum(1 for x in scored if x.get("matches_route"))
-        if matched_cnt:
+        if only_my_routes:
+            digest = (
+                f"По вашему направлению найдено {len(scored)} актуальных акций и скидок."
+                if scored
+                else "По вашему направлению свежих акций сейчас не найдено."
+            )
+        elif matched_cnt:
             digest = (
                 f"Найдено {len(scored)} актуальных акций, из них {matched_cnt} "
                 "совпадают с вашим направлением/регионом."
