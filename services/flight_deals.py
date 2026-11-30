@@ -181,7 +181,7 @@ class FlightDealsFetcher:
     def _cfg(self):
         return dict(self._override_cfg) if isinstance(self._override_cfg, dict) else _read_deals_config()
 
-    def _parse_tp_offer(self, o, orig_code, dest_set, seen):
+    def _parse_tp_offer(self, o, orig_code, dest_set, seen, forced_match=False):
         if not isinstance(o, dict):
             return None
         dest = str(o.get("destination") or "").upper().strip()
@@ -215,7 +215,7 @@ class FlightDealsFetcher:
             "promo_code": "",
             "link": full_link,
             "published_at": dep,
-            "matches_route": dest in dest_set,
+            "matches_route": bool(forced_match or (dest in dest_set)),
         }
 
     def fetch_special_offers(self, token, origins, destinations=None, currency="rub", only_my_routes=True):
@@ -246,7 +246,7 @@ class FlightDealsFetcher:
                     self._log(f"[DEALS] Travelpayouts special_offers failed ({orig_code}->{dest_code}): {e}")
                     continue
                 for o in offers[:5]:
-                    parsed = self._parse_tp_offer(o, orig_code, dest_set, seen)
+                    parsed = self._parse_tp_offer(o, orig_code, dest_set, seen, forced_match=True)
                     if parsed:
                         results.append(parsed)
 
