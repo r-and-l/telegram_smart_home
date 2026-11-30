@@ -876,8 +876,104 @@ def render_flights_report_html(summary):
     return "\n".join(lines)
 
 
+def _render_deals_table(deals):
+    """Строит нативную HTML-таблицу скидок, акций и новостей о распродажах."""
+    if not deals:
+        return ""
+    lines = [
+        '<table bordered striped compact>',
+        "<tr><th>Источник</th><th>Скидка / Акция</th><th>Цена</th><th>Ссылка</th></tr>",
+    ]
+    for d in deals:
+        src = escape(str(d.get("source") or "Скидка"))
+        badge = "🎯 " if d.get("matches_route") else ""
+        text = escape(str(d.get("summary") or d.get("title") or "—"))
+        promo = str(d.get("promo_code") or "").strip()
+        promo_html = f" · <code>{escape(promo)}</code>" if promo else ""
+        price = d.get("price")
+        price_cell = f"<b>{int(price):,} ₽</b>".replace(",", " ") if isinstance(price, (int, float)) and price > 0 else "—"
+        link = str(d.get("link") or "").strip()
+        link_cell = f'<a href="{escape(link)}">Открыть</a>' if link else "—"
+        lines.append(
+            f"<tr>"
+            f"<td>{src}</td>"
+            f"<td>{badge}{text}{promo_html}</td>"
+            f'<td align="center">{price_cell}</td>'
+            f'<td align="center">{link_cell}</td>'
+            f"</tr>"
+        )
+    lines.append("</table>")
+    return "\n".join(lines)
+
+
+def render_flight_price_drop_html(summary, drop_highlights):
+    """Rich HTML уведомление при падении цены или появлении новых билетов в почасовом режиме."""
+    origins_str = ", ".join(summary["origins"])
+    dests = summary.get("destinations") or [summary["destination"]]
+    dest_label = summary.get("destination_label", ", ".join(dests))
+
+    quote_lines = [f"<b>{escape(str(h))}</b>" for h in (drop_highlights or [])]
+    if summary.get("last_ai_verdict"):
+        quote_lines.append(escape(str(summary["last_ai_verdict"])))
+
+    lines = [
+        f"<h3>📉 Умный алерт: {escape(origins_str)} → {escape(dest_label)}</h3>",
+        f"<blockquote>{'<br/>'.join(quote_lines)}</blockquote>" if quote_lines else "",
+    ]
+    lines = [ln for ln in lines if ln]
+
+    results = summary.get("last_results") or []
+    if results:
+        lines.append(_render_flights_results_table(results, default_dest=dests[0]))
+
+    lines.append(_btn_row([
+        _btn("⚙️ Открыть билеты", "/flights:open_menu", "primary"),
+        _btn("🗑 Скрыть", "/flights:dismiss", "danger"),
+    ], align="center"))
+    return "\n".join(lines)
+
+
+def render_deals_alert_html(deals, digest="", provider_label="", route_label=""):
+    """Rich HTML уведомление со свежими скидками, распродажами и дайджестом ИИ."""
+    header_suffix = f": {escape(str(route_label))}" if route_label else ""
+    lines = [f"<h3>🔥 Скидки и акции на авиабилеты{header_suffix}</h3>"]
+
+    quote_parts = []
+    if digest:
+        quote_parts.append(escape(str(digest)))
+    if provider_label:
+        quote_parts.append(f"<i>{escape(str(provider_label))}</i>")
+    if quote_parts:
+        lines.append(f"<blockquote>{' · '.join(quote_parts)}</blockquote>")
+
+    if deals:
+        lines.append(_render_deals_table(deals))
+    else:
+        lines.append("<p>Подходящих свежих скидок сейчас не найдено.</p>")
+
+    lines.append(_btn_row([
+        _btn("🔥 Все скидки", "/flights:open_deals", "primary"),
+        _btn("🗑 Скрыть", "/flights:dismiss", "danger"),
+    ], align="center"))
+    return "\n".join(lines)
+
+
+def _format_schedule_status(summary):
+    enabled = summary.get("enabled", True)
+    check_time = summary.get("check_time", "10:00")
+    mode = summary.get("check_mode", "daily")
+    interval = int(summary.get("check_interval_hours", 1))
+    if not enabled:
+        return "🔴 Выключен"
+    if mode == "hourly_smart":
+        return f"⚡ Каждые {interval} ч (умно) + сводка в {escape(str(check_time))}"
+    if mode == "hourly_always":
+        return f"🔔 Каждые {interval} ч (всегда)"
+    return f"🟢 Раз в день в {escape(str(check_time))}"
+
+
 def render_flights_menu(summary, sub_menu=None):
-    """Rich HTML для меню поиска авиабилетов (основной экран, выбор города вылета, назначения и дат)."""
+    """Rich HTML для меню поиска авиабилетов (основной экран, города, даты и скидки/акции)."""
     origins = summary["origins"]
     origins_str = ", ".join(origins)
     dests = summary.get("destinations") or [summary["destination"]]
@@ -885,11 +981,22 @@ def render_flights_menu(summary, sub_menu=None):
     dest_label = summary.get("destination_label", dests_str)
     enabled = summary["enabled"]
     check_time = summary["check_time"]
+    check_mode = summary.get("check_mode", "daily")
+    check_interval = int(summary.get("check_interval_hours", 1))
     max_price = summary["max_price"]
     price_fmt = f"{max_price:,}".replace(",", " ")
     is_one_way = bool(summary.get("one_way", False))
     trip_badge = "➡️ только туда" if is_one_way else f"🔄 туда-обратно, {summary['stay_min_days']}–{summary['stay_max_days']} дн."
-    schedule_status = f"🟢 Вкл (каждый день в {escape(check_time)})" if enabled else "🔴 Выключен"
+    schedule_status = _format_schedule_status(summary)
+
+    deals_enabled = bool(summary.get("deals_enabled", True))
+    deals_items = summary.get("deals_items") or []
+    deals_matched = int(summary.get("deals_matched_count", 0))
+    llm_label = summary.get("llm_provider_label") or "🧠 Автоанализ"
+    deals_badge = (
+        f"🟢 Вкл ({len(deals_items)} акц., 🎯 {deals_matched})"
+        if deals_enabled else "🔴 Выкл"
+    )
 
     lines = [
         f"<h3>✈️ Авиабилеты: {escape(origins_str)} → {escape(dests_str)}</h3>",
@@ -907,6 +1014,7 @@ def render_flights_menu(summary, sub_menu=None):
             f"в пути ≤ {summary['max_duration_hours']} ч</td></tr>"
         ),
         f"<tr><td><b>⏰ Автопоиск</b></td><td>{schedule_status}</td></tr>",
+        f"<tr><td><b>🔥 Скидки / ИИ</b></td><td>{deals_badge} · {escape(str(llm_label))}</td></tr>",
         "</table>",
     ]
 
@@ -1188,6 +1296,80 @@ def render_flights_menu(summary, sub_menu=None):
         ], align="center"))
         return "\n".join(lines)
 
+    # ─── Подменю скидок, акций и новостей о распродажах ───
+    if sub_menu == "deals":
+        only_my = bool(summary.get("deals_only_my_routes", False))
+        visible_deals = [
+            d for d in deals_items
+            if (not only_my or d.get("matches_route"))
+        ]
+        lines.append("<h4>🔥 Скидки, акции и новости распродаж</h4>")
+
+        if summary.get("is_checking_deals"):
+            lines.append("<blockquote>⏳ <b>Проверяю распродажи, RSS и Telegram-каналы…</b></blockquote>")
+        elif summary.get("deals_error"):
+            lines.append(
+                f"<blockquote>⚠️ <b>Ошибка сбора скидок:</b> {escape(str(summary['deals_error']))}</blockquote>"
+            )
+        elif summary.get("deals_last_digest"):
+            checked_at = summary.get("deals_last_check") or "только что"
+            lines.append(
+                f"<blockquote><b>{escape(str(llm_label))}</b> ({escape(str(checked_at))}): "
+                f"{escape(str(summary['deals_last_digest']))}</blockquote>"
+            )
+
+        if visible_deals:
+            lines.append(_render_deals_table(visible_deals[:10]))
+        elif not summary.get("is_checking_deals"):
+            empty_hint = (
+                "По выбранному маршруту пока нет свежих акций — переключите фильтр на «Все скидки» или нажмите «Проверить скидки»."
+                if only_my
+                else "Нажмите «🔄 Проверить скидки» — бот соберёт акции с Aviasales, Vandrouki, Pirates и Telegram-каналов."
+            )
+            lines.append(f"<p>{empty_hint}</p>")
+
+        lines.append("<details>")
+        lines.append("<summary>📡 <b>Источники скидок и подключение нейросети</b></summary>")
+        lines.append(
+            "<p><b>Источники:</b> Travelpayouts Special Offers, Vandrouki RSS, Pirates.travel RSS, "
+            "Telegram-каналы <code>@vandroukiru</code>, <code>@samokatus</code>, <code>@aviasales</code>.</p>"
+        )
+        if summary.get("llm_configured"):
+            lines.append(
+                f"<p><b>Нейросеть активна:</b> {escape(str(llm_label))} — фильтрует рекламу, "
+                "выделяет промокоды и оценивает выгодность цен.</p>"
+            )
+        else:
+            lines.append(
+                "<p><b>Нейросеть:</b> сейчас работает встроенный автоанализ. "
+                "Для ИИ-анализа добавьте <code>LLM_CONFIG = {'api_key': '...'}</code> в <code>config.py</code> "
+                "(подходит бесплатный ключ Google Gemini, OpenRouter или DeepSeek).</p>"
+            )
+        lines.append("</details>")
+
+        scan_label = "⏳ Сканирую..." if summary.get("is_checking_deals") else "🔄 Проверить скидки"
+        lines.append(_btn_row([
+            _btn(scan_label, "/flights:deals_scan", "primary"),
+            _btn("📤 Прислать подборку", "/flights:deals_report"),
+        ], align="center"))
+
+        filter_btn = _btn(
+            "🎯 Только мои маршруты" if only_my else "🌍 Все горящие скидки",
+            "/flights:deals_filter",
+            "success" if only_my else None,
+        )
+        deals_toggle_btn = (
+            _btn("🔕 Выкл алерты скидок", "/flights:deals_toggle", "danger")
+            if deals_enabled
+            else _btn("🔔 Вкл алерты скидок", "/flights:deals_toggle", "success")
+        )
+        lines.append(_btn_row([filter_btn, deals_toggle_btn], align="center"))
+        lines.append(_btn_row([
+            _btn("⬅️ К билетам", "/menu:flights"),
+            _btn("🏠 Главная", "/back"),
+        ], align="center"))
+        return "\n".join(lines)
+
     # ─── Основной экран ───
     if not summary["has_token"]:
         lines.append(
@@ -1210,6 +1392,9 @@ def render_flights_menu(summary, sub_menu=None):
             f"всего найдено: <b>{summary['last_total']}</b>{counts_str}</p>"
         )
 
+    if summary.get("last_ai_verdict") and not summary["is_searching"]:
+        lines.append(f"<blockquote>{escape(str(summary['last_ai_verdict']))}</blockquote>")
+
     results = summary.get("last_results") or []
     if results:
         lines.append(_render_flights_results_table(results, default_dest=dests[0]))
@@ -1219,11 +1404,16 @@ def render_flights_menu(summary, sub_menu=None):
             "часто на 10–15 тыс. ₽ ниже, чем у агентств на Aviasales.</i></p>"
         )
 
-    # Кнопка немедленного запуска поиска (обновляет таблицу прямо в меню)
-    search_label = "⏳ Идёт поиск..." if summary["is_searching"] else "🔍 Обновить таблицу сейчас"
+    # Кнопка немедленного запуска поиска + переход к скидкам и акциям
+    search_label = "⏳ Идёт поиск..." if summary["is_searching"] else "🔍 Обновить таблицу"
+    deals_btn_label = f"🔥 Скидки ({len(deals_items)}) ▸" if deals_items else "🔥 Скидки и акции ▸"
     lines.append(_btn_row([
         _btn(search_label, "/flights:search", "primary"),
+        _btn(deals_btn_label, "/menu:flights_deals", "success" if deals_matched else None),
+    ], align="center"))
+    lines.append(_btn_row([
         _btn("📤 Прислать отчёт", "/flights:report"),
+        _btn("🔄 Проверить скидки", "/flights:deals_scan"),
     ], align="center"))
 
     # Кнопки перехода к настройке маршрута и дат
@@ -1256,8 +1446,20 @@ def render_flights_menu(summary, sub_menu=None):
         _btn("≤ 48 ч", "/flights:duration:48", "primary" if cur_dur == 48 else None),
     ], align="center"))
 
-    # Настройка времени ежедневной проверки
-    lines.append("<h4>⏰ Время ежедневной проверки</h4>")
+    # Режим и расписание автопроверки
+    lines.append("<h4>⏰ Режим автопоиска и расписание</h4>")
+    lines.append(_btn_row([
+        _btn("📅 Раз в день", "/flights:mode:daily", "primary" if check_mode == "daily" else None),
+        _btn("⚡ Каждый час (умно)", "/flights:mode:hourly_smart", "success" if check_mode == "hourly_smart" else None),
+        _btn("🔔 Каждый час", "/flights:mode:hourly_always", "primary" if check_mode == "hourly_always" else None),
+    ], align="center"))
+    if check_mode in ("hourly_smart", "hourly_always"):
+        lines.append(_btn_row([
+            _btn("1 ч", "/flights:interval:1", "primary" if check_interval == 1 else None),
+            _btn("2 ч", "/flights:interval:2", "primary" if check_interval == 2 else None),
+            _btn("4 ч", "/flights:interval:4", "primary" if check_interval == 4 else None),
+            _btn("6 ч", "/flights:interval:6", "primary" if check_interval == 6 else None),
+        ], align="center"))
     lines.append(_btn_row([
         _btn("➖ 1ч", "/flights:time:-60"),
         _btn("➖ 15м", "/flights:time:-15"),

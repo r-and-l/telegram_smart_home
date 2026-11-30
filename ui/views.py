@@ -597,6 +597,13 @@ def build_flights_keyboard(summary, sub_menu=None):
             [("⬅️ К билетам", "/menu:flights"), ("🏠 Главная", "/back")],
         ]
 
+    if sub_menu == "deals":
+        return [
+            [("🔄 Проверить скидки", "/flights:deals_scan"), ("📤 Прислать подборку", "/flights:deals_report")],
+            [("🎯 Фильтр маршрута", "/flights:deals_filter"), ("🔔 Вкл/Выкл скидки", "/flights:deals_toggle")],
+            [("⬅️ К билетам", "/menu:flights"), ("🏠 Главная", "/back")],
+        ]
+
     enabled = summary["enabled"]
     search_label = "⏳ Поиск..." if summary.get("is_searching") else "🔍 Найти сейчас"
     toggle_btn = (
@@ -605,7 +612,7 @@ def build_flights_keyboard(summary, sub_menu=None):
         else ("🔔 Вкл автопоиск", "/flights:toggle")
     )
     return [
-        [(search_label, "/flights:search")],
+        [(search_label, "/flights:search"), ("🔥 Скидки и акции", "/menu:flights_deals")],
         [
             ("🔄 Туда-обратно", "/flights:one_way:0"),
             ("➡️ В одну сторону", "/flights:one_way:1"),
@@ -624,9 +631,15 @@ def build_flights_keyboard(summary, sub_menu=None):
             ("≤ 3 пер.", "/flights:transfers:3"),
         ],
         [
+            ("≤ 16 ч", "/flights:duration:16"),
             ("≤ 24 ч", "/flights:duration:24"),
             ("≤ 36 ч", "/flights:duration:36"),
             ("≤ 48 ч", "/flights:duration:48"),
+        ],
+        [
+            ("📅 Раз в день", "/flights:mode:daily"),
+            ("⚡ 1ч (умно)", "/flights:mode:hourly_smart"),
+            ("🔔 1ч (всегда)", "/flights:mode:hourly_always"),
         ],
         [
             ("➖ 1ч", "/flights:time:-60"),

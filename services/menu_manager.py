@@ -245,6 +245,7 @@ class MenuManager:
         "flights_origins": "origins",
         "flights_dest": "dest",
         "flights_dates": "dates",
+        "flights_deals": "deals",
     }
 
     def __init__(self, app, telegram_api, light_monitor=None, flight_monitor=None):

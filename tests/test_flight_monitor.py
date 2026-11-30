@@ -522,6 +522,210 @@ class TestFlightMonitor(unittest.TestCase):
         self.assertAlmostEqual(rt_to, 1200 / 60.0, places=2)
         self.assertAlmostEqual(rt_back, 700 / 60.0, places=2)
 
+    @patch("flight_finder.flight_finder.save_csv")
+    def test_hourly_smart_mode_price_drop_and_no_spam(self, _mock_csv):
+        from datetime import datetime, timedelta
+        from ui.rich_views import render_flights_menu
+
+        lm = LightMonitor(self.app, self.tg, store=self.store)
+        fm = FlightMonitor(self.app, self.tg, store=self.store)
+        mm = MenuManager(self.app, self.tg, light_monitor=lm, flight_monitor=fm)
+        auto = Automations(self.app, self.tg, mm)
+        router = Router(self.app, mm, lm, auto, self.tg, flight_monitor=fm)
+
+        router.inline_callback("telegram_callback", {"command": "/flights:mode:hourly_smart", "chat_id": 12345}, {})
+        router.inline_callback("telegram_callback", {"command": "/flights:interval:2", "chat_id": 12345}, {})
+        self.assertEqual(fm.check_mode, "hourly_smart")
+        self.assertEqual(fm.check_interval_hours, 2)
+        html_menu = render_flights_menu(fm.status_summary())
+        self.assertIn("Каждые 2 ч (умно)", html_menu)
+        self.assertIn("/flights:mode:hourly_smart", html_menu)
+
+        def make_row(price):
+            return [{
+                "origin": "MOW", "destination": "SGN", "one_way": False,
+                "price": price, "airline": "SU",
+                "depart": "2027-02-14 21:55", "return": "2027-03-14 10:00",
+                "stay_days": 28, "transfers_to": 0, "transfers_back": 0,
+                "hours_to": 10.5, "hours_back": 11.0,
+                "link": "https://www.aviasales.ru/search/1",
+                "trip_link": "https://ru.trip.com/flights/1",
+            }]
+
+        with patch.object(fm, "get_token", return_value="tok"):
+            # 1-я умная проверка: раньше было 0 билетов -> алерт о появлении
+            with patch("flight_finder.flight_finder.collect", return_value=make_row(52000)):
+                fm.run_search(send_report=False, smart_alert=True, async_run=False)
+            self.assertEqual(len(self.tg.notifications), 1)
+
+            # 2-я умная проверка: цена не изменилась -> тишина (без спама)
+            with patch("flight_finder.flight_finder.collect", return_value=make_row(52000)):
+                fm.run_search(send_report=False, smart_alert=True, async_run=False)
+            self.assertEqual(len(self.tg.notifications), 1)
+
+            # 3-я умная проверка: новый минимум (46 500 ₽) -> Rich HTML алерт о падении цены
+            with patch("flight_finder.flight_finder.collect", return_value=make_row(46500)):
+                fm.run_search(send_report=False, smart_alert=True, async_run=False)
+            self.assertEqual(len(self.tg.notifications), 2)
+            drop_rich = self.tg.notifications[-1][3]
+            self.assertIn("Умный алерт", drop_rich)
+            self.assertIn("Новый минимум", drop_rich)
+            self.assertIn("46 500", drop_rich)
+
+        # Проверяем расписание tick(): запускает поиск когда прошёл интервал, и не раньше
+        fm.deals_enabled = False
+        fm.last_hourly_check_ts = (datetime.now() - timedelta(hours=3)).isoformat(timespec="seconds")
+        with patch.object(fm, "run_search") as mock_run:
+            fm.tick()
+            mock_run.assert_called_once_with(send_report=False, smart_alert=True, async_run=True)
+            mock_run.reset_mock()
+            fm.tick()
+            mock_run.assert_not_called()
+
+    def test_deals_fetcher_dedup_alerts_and_submenu_ui(self):
+        import json as _json
+        from services.flight_deals import FlightDealsFetcher
+        from ui.rich_views import render_flights_menu
+
+        sample_tp = _json.dumps({
+            "data": [{
+                "airline_title": "Aeroflot",
+                "origin": "MOW", "origin_name": "Москва",
+                "destination": "SGN", "destination_name": "Хошимин",
+                "departure_at": "2027-02-14T20:00:00+03:00",
+                "title": "Спецпредложение Москва — Хошимин",
+                "link": "/search/MOW1402SGN1",
+                "price": 24900,
+            }]
+        })
+        sample_rss = (
+            '<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel>'
+            '<item><title>Горящая распродажа во Вьетнам с промокодом VIET2027 за 19900 руб</title>'
+            '<link>https://vandrouki.ru/vietnam-sale/</link>'
+            '<description>Прямые рейсы в Нячанг и Хошимин</description>'
+            '<pubDate>Mon, 30 Nov 2026 18:00:00 +0000</pubDate></item>'
+            '</channel></rss>'
+        )
+        sample_tg = (
+            '<div data-post="samokatus/1001"><div class="tgme_widget_message_text">'
+            'Распродажа в Таиланд и Вьетнам от 21 000 ₽ '
+            '<a href="https://samokatus.ru/asia-sale/">подробнее</a>'
+            '</div></div>'
+        )
+
+        def fake_get(url, timeout=10):
+            if "get_special_offers" in url:
+                return sample_tp
+            if "vandrouki.ru/feed" in url:
+                return sample_rss
+            if "t.me/s/" in url:
+                return sample_tg
+            raise OSError("skip other feed")
+
+        fetcher = FlightDealsFetcher(self.app, cfg={
+            "rss_feeds": [("Vandrouki", "https://vandrouki.ru/feed/")],
+            "telegram_channels": ["samokatus"],
+        })
+        fm = FlightMonitor(self.app, self.tg, store=self.store, deals_fetcher=fetcher)
+        fm.set_origins(["MOW"])
+        fm.set_destinations(["SGN", "CXR"])
+
+        with patch("services.flight_deals._http_get_text", side_effect=fake_get):
+            with patch.object(fm, "get_token", return_value="tok"):
+                deals = fm.run_deals_check(send_alert=True, async_run=False)
+
+        self.assertEqual(len(deals), 3)
+        self.assertTrue(any(d.get("promo_code") == "VIET2027" for d in deals))
+        self.assertTrue(all(d.get("matches_route") for d in deals))
+        self.assertEqual(len(self.tg.notifications), 1)
+        alert_rich = self.tg.notifications[0][3]
+        self.assertIn("Скидки и акции", alert_rich)
+        self.assertIn("VIET2027", alert_rich)
+
+        # Повторная проверка тех же постов НЕ шлёт повторный алерт (дедупликация seen_ids)
+        with patch("services.flight_deals._http_get_text", side_effect=fake_get):
+            with patch.object(fm, "get_token", return_value="tok"):
+                fm.run_deals_check(send_alert=True, async_run=False)
+        self.assertEqual(len(self.tg.notifications), 1)
+
+        # Проверяем подменю скидок и роутинг кнопок
+        lm = LightMonitor(self.app, self.tg, store=self.store)
+        mm = MenuManager(self.app, self.tg, light_monitor=lm, flight_monitor=fm)
+        auto = Automations(self.app, self.tg, mm)
+        router = Router(self.app, mm, lm, auto, self.tg, flight_monitor=fm)
+
+        router.inline_callback("telegram_callback", {"command": "/menu:flights_deals", "chat_id": 12345}, {})
+        self.assertEqual(mm.current_menu, "flights_deals")
+        deals_html = render_flights_menu(fm.status_summary(), sub_menu="deals")
+        self.assertIn("🔥 Скидки, акции и новости распродаж", deals_html)
+        self.assertIn("<table bordered striped compact>", deals_html)
+        self.assertIn("VIET2027", deals_html)
+
+        router.inline_callback("telegram_callback", {"command": "/flights:deals_filter", "chat_id": 12345}, {})
+        self.assertTrue(fm.deals_only_my_routes)
+        router.inline_callback("telegram_callback", {"command": "/flights:deals_toggle", "chat_id": 12345}, {})
+        self.assertFalse(fm.deals_enabled)
+
+    def test_llm_client_gemini_openai_and_graceful_fallback(self):
+        import json as _json
+        import urllib.request
+        from unittest.mock import MagicMock
+        from services.llm_client import LLMClient
+
+        sample_deals = [
+            {"id": "d1", "source": "Vandrouki", "title": "Вьетнам 19900₽", "text": "Акция", "price": 19900},
+            {"id": "d2", "source": "@spam", "title": "Купите eSIM", "text": "реклама erid:123", "price": None},
+        ]
+        ctx = {"origins": ["MOW"], "destinations": ["SGN"], "max_price": 60000, "keywords": ["вьетнам", "sgn"]}
+
+        # 1. Gemini provider mock
+        gem = LLMClient(self.app, cfg={"enabled": True, "provider": "auto", "api_key": "AIzaFakeKey123"})
+        self.assertTrue(gem.is_configured())
+        self.assertIn("Gemini", gem.provider_label())
+        gem_payload = {
+            "candidates": [{
+                "content": {
+                    "parts": [{
+                        "text": _json.dumps({
+                            "digest": "Отличная распродажа во Вьетнам за 19 900 ₽.",
+                            "items": [
+                                {"id": "d1", "score": 9, "matches_route": True, "summary": "Москва → Вьетнам за 19 900 ₽", "promo_code": "FLYVN"},
+                                {"id": "d2", "score": 1, "matches_route": False, "summary": "Реклама", "promo_code": ""},
+                            ],
+                        }, ensure_ascii=False)
+                    }]
+                }
+            }]
+        }
+        mock_resp = MagicMock()
+        mock_resp.__enter__.return_value.read.return_value = _json.dumps(gem_payload).encode("utf-8")
+        with patch.object(urllib.request, "urlopen", return_value=mock_resp):
+            res = gem.analyze_deals(sample_deals, ctx)
+        self.assertTrue(res["used_llm"])
+        self.assertEqual(len(res["items"]), 1)
+        self.assertEqual(res["items"][0]["id"], "d1")
+        self.assertEqual(res["items"][0]["promo_code"], "FLYVN")
+
+        # 2. OpenAI-compatible provider (DeepSeek) + fallback on error
+        ds = LLMClient(self.app, cfg={"enabled": True, "provider": "deepseek", "api_key": "sk-fake"})
+        ds_payload = {
+            "choices": [{"message": {"content": _json.dumps({"verdict": "Стоит брать — цена ниже средней."})}}]
+        }
+        mock_ds = MagicMock()
+        mock_ds.__enter__.return_value.read.return_value = _json.dumps(ds_payload).encode("utf-8")
+        flights = [{"origin": "MOW", "destination": "SGN", "price": 45000, "hours_to": 14.0, "one_way": False}]
+        with patch.object(urllib.request, "urlopen", return_value=mock_ds):
+            verdict = ds.evaluate_flights(flights, {}, ctx)
+        self.assertIn("Стоит брать", verdict)
+
+        # При сетевой ошибке LLM без падения возвращается эвристика
+        with patch.object(urllib.request, "urlopen", side_effect=OSError("network down")):
+            fb = ds.analyze_deals(sample_deals, ctx)
+            fb_verdict = ds.evaluate_flights(flights, {"MOW->SGN:rt": {"min_price": 50000}}, ctx)
+        self.assertFalse(fb["used_llm"])
+        self.assertEqual(len(fb["items"]), 1)  # реклама отсеяна эвристикой
+        self.assertIn("Новый минимум", fb_verdict)
+
 
 if __name__ == "__main__":
     unittest.main()

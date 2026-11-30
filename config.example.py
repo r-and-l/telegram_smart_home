@@ -121,8 +121,30 @@ FLIGHT_CONFIG = {
     "max_duration_hours": 36,        # Максимум времени в пути в одну сторону, ч
     "top_n": 5,                      # Сколько лучших вариантов показывать в отчёте
     "currency": "rub",
-    "check_time": "10:00",           # Время ежедневной автопроверки по умолчанию (ЧЧ:ММ)
-    "enabled": True,                 # Включена ли ежедневная автопроверка
+    "check_time": "10:00",           # Время ежедневной сводки (ЧЧ:ММ)
+    "check_mode": "hourly_smart",    # "daily" | "hourly_smart" (умные алерты при падении цены) | "hourly_always"
+    "check_interval_hours": 1,       # Интервал почасовой проверки (1..12 ч)
+    "deals_enabled": True,           # Автомониторинг скидок и распродаж каждый час
+    "enabled": True,                 # Включён ли автопоиск билетов
+}
+
+# Источники скидок и новостей о распродажах (опционально)
+FLIGHT_DEALS_CONFIG = {
+    "rss_feeds": [
+        ("Vandrouki", "https://vandrouki.ru/feed/"),
+        ("Pirates", "https://pirates.travel/feed/"),
+    ],
+    "telegram_channels": ["vandroukiru", "samokatus", "aviasales"],
+}
+
+# Опциональное подключение облачной нейросети для анализа скидок и оценки цен
+# Без api_key бот автоматически работает на встроенном эвристическом анализе.
+LLM_CONFIG = {
+    "enabled": True,
+    "provider": "auto",              # "auto" | "gemini" | "openrouter" | "deepseek" | "openai"
+    "api_key": "",                   # Или переменная окружения GEMINI_API_KEY / OPENROUTER_API_KEY / DEEPSEEK_API_KEY
+    "model": "",                     # Пусто = модель по умолчанию (gemini-2.5-flash / deepseek-chat / gpt-4o-mini)
+    "base_url": "",                  # Опционально для своего OpenAI-совместимого прокси или Ollama
 }
 
 TELEGRAM_CONFIG = {

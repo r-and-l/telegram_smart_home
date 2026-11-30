@@ -325,12 +325,44 @@ class Router:
             self.menu_manager.show_menu("flights")
             return
 
+        if payload == "open_deals":
+            if self._current_callback_message_id and self._current_callback_message_id != self.telegram.main_message_id:
+                self.telegram.delete_notification(self._current_callback_message_id)
+            self.telegram.last_text = None
+            self.menu_manager.show_menu("flights_deals")
+            return
+
+        if payload == "deals_scan":
+            self.flight_monitor.run_deals_check(send_alert=False, force_report=False, async_run=True)
+            self.menu_manager.show_menu("flights_deals")
+            return
+
+        if payload == "deals_report":
+            self.flight_monitor.run_deals_check(send_alert=False, force_report=True, async_run=True)
+            self.menu_manager.show_menu("flights_deals")
+            return
+
         target_menu = "flights"
 
         if payload == "toggle":
             self.flight_monitor.toggle_enabled()
         elif payload == "reset":
             self.flight_monitor.reset_settings()
+        elif payload == "deals_toggle":
+            self.flight_monitor.toggle_deals_enabled()
+            target_menu = "flights_deals"
+        elif payload == "deals_filter":
+            self.flight_monitor.toggle_deals_only_my_routes()
+            target_menu = "flights_deals"
+        elif payload.startswith("mode:"):
+            mode = payload.split(":", 1)[1]
+            self.flight_monitor.set_check_mode(mode)
+        elif payload.startswith("interval:"):
+            try:
+                hrs = int(payload.split(":", 1)[1])
+                self.flight_monitor.set_check_interval_hours(hrs)
+            except ValueError:
+                return
         elif payload.startswith("origin:"):
             code = payload.split(":", 1)[1]
             self.flight_monitor.toggle_origin(code)
