@@ -11,7 +11,7 @@ from flight_finder import flight_finder
 
 DEFAULT_RSS_FEEDS = [
     ("Vandrouki", "https://vandrouki.ru/feed/"),
-    ("Pirates", "https://pirates.travel/feed/"),
+    ("TravelRadar", "https://travelradar.world/feed/"),
 ]
 
 DEFAULT_TG_CHANNELS = [
@@ -70,11 +70,15 @@ def _extract_promo(text):
     return candidate
 
 
-def _http_get_text(url, timeout=10):
+def _http_get_text(url, timeout=8):
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "Mozilla/5.0 (compatible; TelegramSmartHomeBot/1.0)",
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/126.0.0.0 Safari/537.36"
+            ),
             "Accept-Language": "ru-RU,ru;q=0.9",
         },
     )

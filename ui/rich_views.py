@@ -1331,7 +1331,7 @@ def render_flights_menu(summary, sub_menu=None):
         lines.append("<details>")
         lines.append("<summary>📡 <b>Источники скидок и подключение нейросети</b></summary>")
         lines.append(
-            "<p><b>Источники:</b> Travelpayouts Special Offers, Vandrouki RSS, Pirates.travel RSS, "
+            "<p><b>Источники:</b> Travelpayouts Special Offers, Vandrouki RSS, TravelRadar RSS, "
             "Telegram-каналы <code>@vandroukiru</code>, <code>@samokatus</code>, <code>@aviasales</code>.</p>"
         )
         if summary.get("llm_configured"):

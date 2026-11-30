@@ -132,7 +132,7 @@ FLIGHT_CONFIG = {
 FLIGHT_DEALS_CONFIG = {
     "rss_feeds": [
         ("Vandrouki", "https://vandrouki.ru/feed/"),
-        ("Pirates", "https://pirates.travel/feed/"),
+        ("TravelRadar", "https://travelradar.world/feed/"),
     ],
     "telegram_channels": ["vandroukiru", "samokatus", "aviasales"],
 }
