@@ -14,7 +14,7 @@ def _read_llm_config():
 
 _PROVIDER_DEFAULTS = {
     "gemini": {
-        "model": "gemini-3.8-flash",
+        "model": "gemini-3.5-flash-lite",
         "base_url": "https://generativelanguage.googleapis.com/v1beta",
     },
     "openrouter": {
@@ -30,6 +30,12 @@ _PROVIDER_DEFAULTS = {
         "base_url": "https://api.openai.com/v1",
     },
 }
+
+_GEMINI_FALLBACK_MODELS = (
+    "gemini-3.5-flash-lite",
+    "gemini-3-flash-preview",
+    "gemini-3.8-flash",
+)
 
 _DEAL_HOT_WORDS = (
     "распродаж", "скидк", "промокод", "ошибоч", "горящ", "дешев", "акци",
@@ -120,7 +126,9 @@ class LLMClient:
         user_text = json.dumps(user_payload, ensure_ascii=False)
         try:
             if s["provider"] == "gemini":
-                url = f"{s['base_url']}/models/{s['model']}:generateContent?key={s['api_key']}"
+                candidates = [s["model"]] + [
+                    m for m in _GEMINI_FALLBACK_MODELS if m != s["model"]
+                ]
                 body = {
                     "system_instruction": {"parts": [{"text": system_prompt}]},
                     "contents": [{"role": "user", "parts": [{"text": user_text}]}],
@@ -129,19 +137,35 @@ class LLMClient:
                         "responseMimeType": "application/json",
                     },
                 }
-                req = urllib.request.Request(
-                    url,
-                    data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                )
-                with urllib.request.urlopen(req, timeout=s["timeout"]) as resp:
-                    raw = json.loads(resp.read().decode("utf-8"))
-                parts = (
-                    raw.get("candidates", [{}])[0]
-                    .get("content", {})
-                    .get("parts", [])
-                )
-                text = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
+                encoded = json.dumps(body, ensure_ascii=False).encode("utf-8")
+                text = ""
+                last_err = None
+                for model_name in candidates:
+                    url = f"{s['base_url']}/models/{model_name}:generateContent?key={s['api_key']}"
+                    req = urllib.request.Request(
+                        url,
+                        data=encoded,
+                        headers={"Content-Type": "application/json"},
+                    )
+                    try:
+                        with urllib.request.urlopen(req, timeout=s["timeout"]) as resp:
+                            raw = json.loads(resp.read().decode("utf-8"))
+                        parts = (
+                            raw.get("candidates", [{}])[0]
+                            .get("content", {})
+                            .get("parts", [])
+                        )
+                        text = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
+                        if text:
+                            break
+                    except urllib.error.HTTPError as e:
+                        last_err = e
+                        if e.code in (404, 429, 503):
+                            self._log(f"[LLM] Gemini {model_name} returned HTTP {e.code}, trying fallback")
+                            continue
+                        raise
+                if not text and last_err is not None:
+                    raise last_err
             else:
                 url = f"{s['base_url']}/chat/completions"
                 body = {
@@ -307,7 +331,10 @@ class LLMClient:
             score = 5
             matched = bool(d.get("matches_route"))
             if not matched and keywords:
-                matched = any(kw in haystack for kw in keywords)
+                matched = any(
+                    re.search(rf"(?<!\w){re.escape(kw)}", haystack)
+                    for kw in keywords
+                )
             if matched:
                 score += 3
 

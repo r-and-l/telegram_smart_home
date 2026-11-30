@@ -143,7 +143,7 @@ LLM_CONFIG = {
     "enabled": True,
     "provider": "auto",              # "auto" | "gemini" | "openrouter" | "deepseek" | "openai"
     "api_key": "",                   # Или переменная окружения GEMINI_API_KEY / OPENROUTER_API_KEY / DEEPSEEK_API_KEY
-    "model": "",                     # Пусто = модель по умолчанию (gemini-3.8-flash / deepseek-chat / gpt-4o-mini)
+    "model": "",                     # Пусто = модель по умолчанию (gemini-3.5-flash-lite / deepseek-chat / gpt-4o-mini)
     "base_url": "",                  # Опционально для своего OpenAI-совместимого прокси или Ollama
 }
 

@@ -682,7 +682,7 @@ class TestFlightMonitor(unittest.TestCase):
         gem = LLMClient(self.app, cfg={"enabled": True, "provider": "auto", "api_key": "AQ.FakeKey123"})
         self.assertTrue(gem.is_configured())
         self.assertIn("Gemini", gem.provider_label())
-        self.assertIn("gemini-3.8-flash", gem.provider_label())
+        self.assertIn("gemini-3.5-flash-lite", gem.provider_label())
         gem_payload = {
             "candidates": [{
                 "content": {
@@ -720,11 +720,17 @@ class TestFlightMonitor(unittest.TestCase):
         self.assertIn("Стоит брать", verdict)
 
         # При сетевой ошибке LLM без падения возвращается эвристика
+        brazil_deals = sample_deals + [
+            {"id": "d3", "source": "Vandrouki", "title": "Бразилия + Марокко", "text": "Тур по Америке", "price": None},
+        ]
         with patch.object(urllib.request, "urlopen", side_effect=OSError("network down")):
-            fb = ds.analyze_deals(sample_deals, ctx)
+            fb = ds.analyze_deals(brazil_deals, {"origins": ["MOW"], "destinations": ["SGN"], "max_price": 60000, "keywords": ["вьетнам", "ази", "sgn"]})
             fb_verdict = ds.evaluate_flights(flights, {"MOW->SGN:rt": {"min_price": 50000}}, ctx)
         self.assertFalse(fb["used_llm"])
-        self.assertEqual(len(fb["items"]), 1)  # реклама отсеяна эвристикой
+        by_id = {d["id"]: d for d in fb["items"]}
+        self.assertNotIn("d2", by_id)  # реклама отсеяна эвристикой
+        self.assertTrue(by_id["d1"]["matches_route"])
+        self.assertFalse(by_id["d3"]["matches_route"])  # «Бразилия» не должна совпадать с «ази»
         self.assertIn("Новый минимум", fb_verdict)
 
 
