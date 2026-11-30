@@ -470,6 +470,58 @@ class TestFlightMonitor(unittest.TestCase):
             mock_places.assert_not_called()
         self.assertEqual(fm.place_search_query, "")
 
+    def test_total_duration_includes_layovers_from_link_and_filters_16h(self):
+        from flight_finder import flight_finder
+
+        # Реальная структура ответа Travelpayouts v3: duration_to=705 (11.8ч в воздухе),
+        # но в link (?t=...) реальное время с пересадкой: 1280 мин (21.3ч) туда и 1165 мин (19.4ч) обратно
+        ticket_with_layover = {
+            "departure_at": "2027-02-14T21:55:00+03:00",
+            "return_at": "2027-03-16T02:30:00+07:00",
+            "price": 50056,
+            "airline": "3U",
+            "transfers": 1,
+            "return_transfers": 1,
+            "duration": 2445,
+            "duration_to": 705,
+            "duration_back": 815,
+            "link": "/search/MOW1402SGN16031?t=S718034197001803510900001280SVOTFUSGN18051642001805219700001165SGNPEKSVO_hash_50056",
+        }
+        h_to, h_back = flight_finder.extract_leg_durations_hours(ticket_with_layover, one_way=False)
+        self.assertAlmostEqual(h_to, 1280 / 60.0, places=2)
+        self.assertAlmostEqual(h_back, 1165 / 60.0, places=2)
+
+        # Один и тот же билет отфильтровывается при лимите <=16ч и проходит при <=24ч с реальными часами 21.3/19.4
+        with patch("flight_finder.flight_finder.fetch", return_value=[ticket_with_layover]):
+            rows_16 = flight_finder.collect(
+                token="tok", origins=["MOW"], destinations=["SGN"],
+                depart_from="2027-02-12", depart_to="2027-02-15",
+                stay_min_days=27, stay_max_days=33,
+                max_price=100000, max_transfers=1, max_duration_hours=16, delay=0,
+            )
+            rows_24 = flight_finder.collect(
+                token="tok", origins=["MOW"], destinations=["SGN"],
+                depart_from="2027-02-12", depart_to="2027-02-15",
+                stay_min_days=27, stay_max_days=33,
+                max_price=100000, max_transfers=1, max_duration_hours=24, delay=0,
+            )
+        self.assertEqual(rows_16, [])
+        self.assertEqual(len(rows_24), 1)
+        self.assertEqual(rows_24[0]["hours_to"], 21.3)
+        self.assertEqual(rows_24[0]["hours_back"], 19.4)
+
+        # One-way с пересадкой без ?t= использует общее поле duration
+        ow_ticket = {"duration": 1280, "duration_to": 705, "transfers": 1, "link": "/search/plain"}
+        ow_to, ow_back = flight_finder.extract_leg_durations_hours(ow_ticket, one_way=True)
+        self.assertAlmostEqual(ow_to, 1280 / 60.0, places=2)
+        self.assertEqual(ow_back, 0.0)
+
+        # Round-trip без ?t=, где пересадка только на пути туда
+        rt_no_t = {"duration": 1900, "duration_to": 700, "duration_back": 700, "transfers": 1, "return_transfers": 0}
+        rt_to, rt_back = flight_finder.extract_leg_durations_hours(rt_no_t, one_way=False)
+        self.assertAlmostEqual(rt_to, 1200 / 60.0, places=2)
+        self.assertAlmostEqual(rt_back, 700 / 60.0, places=2)
+
 
 if __name__ == "__main__":
     unittest.main()

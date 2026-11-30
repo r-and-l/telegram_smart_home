@@ -18,6 +18,7 @@ import argparse
 import csv
 import json
 import os
+import re
 import socket
 import sys
 import time
@@ -402,6 +403,57 @@ def _as_date(val) -> date:
     return date.fromisoformat(str(val))
 
 
+_LINK_T_PARAM_RE = re.compile(r"[?&]t=([^&]+)")
+_LINK_LEG_DUR_RE = re.compile(r"\d{10}\d{10}(\d{6})(?=[A-Z]{6,})")
+
+
+def extract_leg_durations_hours(ticket: dict, one_way: bool = False) -> tuple[float, float]:
+    """
+    Возвращает реальное время в пути в часах (туда, обратно) С УЧЁТОМ пересадок.
+
+    В Travelpayouts v3/prices_for_dates поля duration_to и duration_back содержат
+    только чистое полётное время в воздухе (без ожидания на пересадках),
+    тогда как поле duration равно суммарному времени в пути с пересадками,
+    а в параметре t=... поля link закодированы точные длительности каждого плеча
+    в минутах с пересадками.
+    """
+    link = str(ticket.get("link") or "")
+    t_match = _LINK_T_PARAM_RE.search(link)
+    leg_mins: list[int] = []
+    if t_match:
+        t_head = t_match.group(1).split("_", 1)[0]
+        leg_mins = [int(m) for m in _LINK_LEG_DUR_RE.findall(t_head)]
+
+    total_dur = int(ticket.get("duration") or 0)
+    air_to = int(ticket.get("duration_to") or 0)
+    air_back = 0 if one_way else int(ticket.get("duration_back") or 0)
+
+    if one_way:
+        if leg_mins:
+            return leg_mins[0] / 60.0, 0.0
+        best_min = max(total_dur, air_to)
+        return best_min / 60.0, 0.0
+
+    if len(leg_mins) >= 2:
+        leg_to, leg_back = leg_mins[0], leg_mins[1]
+        if (total_dur and leg_to + leg_back == total_dur) or (
+            leg_to >= air_to and leg_back >= air_back
+        ):
+            return leg_to / 60.0, leg_back / 60.0
+
+    if total_dur > air_to + air_back and (air_to > 0 or air_back > 0):
+        extra = total_dur - (air_to + air_back)
+        tr_to = int(ticket.get("transfers") or 0)
+        tr_back = int(ticket.get("return_transfers") or 0)
+        if tr_to > 0 and tr_back == 0:
+            return (air_to + extra) / 60.0, air_back / 60.0
+        if tr_back > 0 and tr_to == 0:
+            return air_to / 60.0, (air_back + extra) / 60.0
+        return (air_to + extra / 2.0) / 60.0, (air_back + extra / 2.0) / 60.0
+
+    return (air_to or total_dur) / 60.0, air_back / 60.0
+
+
 def collect(
     token: str | None = None,
     origins: list[str] | None = None,
@@ -502,8 +554,7 @@ def collect(
                         if max(transfers_to, transfers_back) > max_transfers:
                             continue
 
-                        dur_to = (t.get("duration_to") or t.get("duration") or 0) / 60   # минуты -> часы
-                        dur_back = 0.0 if one_way else (t.get("duration_back", 0) / 60)
+                        dur_to, dur_back = extract_leg_durations_hours(t, one_way=one_way)
                         if max(dur_to, dur_back) > max_duration_hours:
                             continue
 
