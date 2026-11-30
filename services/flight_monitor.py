@@ -642,12 +642,23 @@ class FlightMonitor:
 
     def _route_context(self):
         kw_info = build_route_keywords(self.origins, self.destinations, self.custom_airports)
+        try:
+            d_from = date.fromisoformat(self.depart_from)
+            d_to = date.fromisoformat(self.depart_to)
+            ret_from = "" if self.one_way else (d_from + timedelta(days=self.stay_min_days)).isoformat()
+            ret_to = "" if self.one_way else (d_to + timedelta(days=self.stay_max_days)).isoformat()
+        except Exception:
+            ret_from, ret_to = "", ""
         return {
             "origins": list(self.origins),
             "destinations": list(self.destinations),
             "destinations_labels": [f"{self.city_name(c)} ({c})" for c in self.destinations],
             "depart_from": self.depart_from,
             "depart_to": self.depart_to,
+            "return_from": ret_from,
+            "return_to": ret_to,
+            "stay_min_days": self.stay_min_days,
+            "stay_max_days": self.stay_max_days,
             "one_way": self.one_way,
             "max_price": self.max_price,
             "max_transfers": self.max_transfers,
@@ -975,6 +986,10 @@ class FlightMonitor:
                 currency=currency,
                 only_my_routes=self.deals_only_my_routes,
                 custom_airports=self.custom_airports,
+                depart_from=self.depart_from,
+                depart_to=self.depart_to,
+                stay_max_days=self.stay_max_days,
+                one_way=self.one_way,
             )
             analyzed = self.llm.analyze_deals(
                 raw_deals,

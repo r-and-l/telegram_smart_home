@@ -741,6 +741,173 @@ class TestFlightMonitor(unittest.TestCase):
         self.assertFalse(by_id["d3"]["matches_route"])  # «Бразилия» не должна совпадать с «ази»
         self.assertIn("Новый минимум", fb_verdict)
 
+    def test_exact_pair_drilldown_and_split_one_way_combo(self):
+        from flight_finder import flight_finder
+        from ui.rich_views import render_flights_menu
+
+        def fake_fetch(origin, dep_q, ret_q="", token=None, destination="SGN",
+                       currency="rub", one_way=False, raise_on_error=False,
+                       direct=False, limit=1000, page=1):
+            if not one_way:
+                # Месячный кэш возвращает только более дешёвый 2-пересадочный MU, затеняющий 1-пересадочный 3U
+                if dep_q == "2027-02" and ret_q == "2027-03":
+                    return [{
+                        "departure_at": "2027-02-15T20:00:00+03:00",
+                        "return_at": "2027-03-15T10:00:00+07:00",
+                        "price": 61464,
+                        "airline": "MU",
+                        "transfers": 2,
+                        "return_transfers": 1,
+                        "duration": 2110,
+                        "duration_to": 845,
+                        "duration_back": 850,
+                        "link": "/search/MOW1502SGN15031",
+                    }]
+                # Точный запрос по паре дат раскрывает 1-пересадочный 3U за 64 689 ₽
+                if dep_q == "2027-02-15" and ret_q == "2027-03-15":
+                    return [{
+                        "departure_at": "2027-02-15T21:55:00+03:00",
+                        "return_at": "2027-03-15T02:30:00+07:00",
+                        "price": 64689,
+                        "airline": "3U",
+                        "transfers": 1,
+                        "return_transfers": 1,
+                        "duration": 2180,
+                        "duration_to": 705,
+                        "duration_back": 800,
+                        "link": "/search/MOW1502SGN15031?t=3U18026421001802733300001280SVOTFUSGN18050000001805054000000900SGNTFUSVO_x_64689",
+                    }]
+                return []
+            # One-way кэш даёт составной маршрут 14.02 -> 12.03 (26 дн.): 3U 29 239 ₽ + CA 25 054 ₽ = 54 293 ₽
+            if origin == "MOW" and destination == "SGN" and dep_q == "2027-02":
+                return [{
+                    "departure_at": "2027-02-14T21:55:00+03:00",
+                    "price": 29239,
+                    "airline": "3U",
+                    "transfers": 1,
+                    "duration": 1280,
+                    "duration_to": 705,
+                    "link": "/search/MOW1402SGN1",
+                }]
+            if origin == "SGN" and destination == "MOW" and dep_q == "2027-03":
+                return [{
+                    "departure_at": "2027-03-12T02:30:00+07:00",
+                    "price": 25054,
+                    "airline": "CA",
+                    "transfers": 1,
+                    "duration": 995,
+                    "duration_to": 810,
+                    "link": "/search/SGN1203MOW1",
+                }]
+            return []
+
+        with patch("flight_finder.flight_finder.fetch", side_effect=fake_fetch):
+            rows = flight_finder.collect(
+                token="tok", origins=["MOW"], destinations=["SGN"],
+                depart_from="2027-02-14", depart_to="2027-02-15",
+                stay_min_days=26, stay_max_days=30,
+                max_price=65000, max_transfers=1, max_duration_hours=24, delay=0,
+            )
+
+        self.assertEqual(len(rows), 2)
+        # 1-й по цене — сборный 2xOW (54 293 ₽, 14.02 -> 12.03, 26 дн.)
+        self.assertEqual(rows[0]["price"], 54293)
+        self.assertTrue(rows[0]["split_ticket"])
+        self.assertEqual(rows[0]["airline"], "3U+CA")
+        self.assertEqual(rows[0]["stay_days"], 26)
+        self.assertIn("/search/MOW1402SGN12031", rows[0]["link"])
+        # 2-й — раскрытый точным запросом 1-пересадочный RT (64 689 ₽, 15.02 -> 15.03, 28 дн.)
+        self.assertEqual(rows[1]["price"], 64689)
+        self.assertFalse(rows[1]["split_ticket"])
+        self.assertEqual(rows[1]["airline"], "3U")
+
+        fm = FlightMonitor(self.app, self.tg, store=self.store)
+        fm.last_results = rows
+        fm.last_total = len(rows)
+        html_out = render_flights_menu(fm.status_summary())
+        self.assertIn("🧩 3U+CA", html_out)
+        self.assertIn("54 293 ₽", html_out)
+
+    def test_deals_date_and_route_filtering(self):
+        import json as _json
+        from datetime import date as _date
+        from services.flight_deals import FlightDealsFetcher, deal_matches_dates
+
+        # Прямые проверки deal_matches_dates для поездки 12–15 февр 2027 (обратно до 20 мар 2027)
+        d_from, d_to, stay_max = "2027-02-12", "2027-02-15", 33
+        ref_today = _date(2026, 12, 1)
+
+        self.assertFalse(deal_matches_dates(
+            {"kind": "special_offer", "published_at": "2026-12-02", "title": "Москва → Хошимин"},
+            d_from, d_to, stay_max, today=ref_today,
+        ))
+        self.assertFalse(deal_matches_dates(
+            {"kind": "special_offer", "published_at": "2027-08-20", "title": "Москва → Дананг"},
+            d_from, d_to, stay_max, today=ref_today,
+        ))
+        self.assertTrue(deal_matches_dates(
+            {"kind": "special_offer", "published_at": "2027-02-14", "title": "Москва → Хошимин"},
+            d_from, d_to, stay_max, today=ref_today,
+        ))
+        self.assertFalse(deal_matches_dates(
+            {"kind": "telegram", "title": "Москва → Нячанг за 18 500 ₽ (сегодня в ночь)", "text": "Вылет сегодня"},
+            d_from, d_to, stay_max, today=ref_today,
+        ))
+        self.assertFalse(deal_matches_dates(
+            {"kind": "rss", "title": "Прямые рейсы во Вьетнам", "text": "Вылеты 2 и 4 декабря за 14 900 руб"},
+            d_from, d_to, stay_max, today=ref_today,
+        ))
+        self.assertTrue(deal_matches_dates(
+            {"kind": "rss", "title": "Распродажа во Вьетнам", "text": "Перелёты с января по март 2027 от 29 000 руб"},
+            d_from, d_to, stay_max, today=ref_today,
+        ))
+        self.assertIsNone(deal_matches_dates(
+            {"kind": "rss", "title": "Промокод VIET2027 во Вьетнам", "text": "Скидка 10% на билеты"},
+            d_from, d_to, stay_max, today=ref_today,
+        ))
+
+        # Сквозной фильтр fetch_all: вылеты в декабре и «сегодня в ночь» отсеиваются, февраль 2027 остаётся
+        sample_tp = _json.dumps({
+            "data": [
+                {"origin": "MOW", "destination": "SGN", "destination_name": "Хошимин",
+                 "departure_at": "2026-12-02T19:00:00+03:00", "price": 30181, "link": "/dec"},
+                {"origin": "MOW", "destination": "SGN", "destination_name": "Хошимин",
+                 "departure_at": "2027-02-14T19:00:00+03:00", "price": 28900, "link": "/feb"},
+            ]
+        })
+        sample_rss = (
+            '<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel>'
+            '<item><title>Прямые рейсы Аэрофлота во Вьетнам</title>'
+            '<link>https://vandrouki.ru/dec-vn/</link>'
+            '<description>Вылеты 2 и 4 декабря за 14900 руб</description></item>'
+            '<item><title>Распродажа во Вьетнам на февраль 2027</title>'
+            '<link>https://vandrouki.ru/feb-vn/</link>'
+            '<description>Билеты в Хошимин и Нячанг в феврале и марте 2027 от 35000 руб</description></item>'
+            '</channel></rss>'
+        )
+
+        def fake_get(url, timeout=10):
+            if "get_special_offers" in url:
+                return sample_tp
+            if "vandrouki.ru/feed" in url:
+                return sample_rss
+            raise OSError("skip")
+
+        fetcher = FlightDealsFetcher(self.app, cfg={
+            "rss_feeds": [("Vandrouki", "https://vandrouki.ru/feed/")],
+            "telegram_channels": [],
+        })
+        with patch("services.flight_deals._http_get_text", side_effect=fake_get):
+            items = fetcher.fetch_all(
+                token="tok", origins=["MOW"], destinations=["SGN"],
+                only_my_routes=True, depart_from=d_from, depart_to=d_to, stay_max_days=stay_max,
+            )
+        links = [x["link"] for x in items]
+        self.assertEqual(len(items), 2)
+        self.assertTrue(any("/feb" in ln for ln in links))
+        self.assertTrue(any("feb-vn" in ln for ln in links))
+        self.assertFalse(any("/dec" in ln or "dec-vn" in ln for ln in links))
+
 
 if __name__ == "__main__":
     unittest.main()

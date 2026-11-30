@@ -290,6 +290,23 @@ def city_label(iata: str) -> str:
     return f"{name} ({code})" if name else code
 
 
+def build_aviasales_search_link(
+    origin: str,
+    destination: str,
+    depart_dt_str: str,
+    return_dt_str: str = "",
+) -> str:
+    """Формирует прямую ссылку на поиск на Aviasales по точным датам (туда-обратно или в одну сторону)."""
+    orig = str(origin).upper().strip()
+    dest = str(destination).upper().strip()
+    dep_d = _as_date(str(depart_dt_str)[:10])
+    rdate = str(return_dt_str or "")[:10]
+    if not rdate:
+        return f"https://www.aviasales.ru/search/{orig}{dep_d:%d%m}{dest}1"
+    ret_d = _as_date(rdate)
+    return f"https://www.aviasales.ru/search/{orig}{dep_d:%d%m}{dest}{ret_d:%d%m}1"
+
+
 def build_trip_link(
     origin: str,
     destination: str,
@@ -337,22 +354,29 @@ def fetch(
     currency: str = CURRENCY,
     one_way: bool = False,
     raise_on_error: bool = False,
+    direct: bool = False,
+    limit: int = 1000,
+    page: int = 1,
 ) -> list[dict]:
-    """Запрос цен на месяц вылета (и месяц возврата для перелётов туда-обратно)."""
+    """Запрос цен на месяц или точную дату вылета (и возврата для перелётов туда-обратно)."""
     active_token = token if token is not None else TOKEN
     params = {
         "origin": origin,
         "destination": destination,
-        "departure_at": depart_month,   # формат YYYY-MM
+        "departure_at": depart_month,   # формат YYYY-MM или YYYY-MM-DD
         "unique": "false",
         "sorting": "price",
-        "cur": currency,
-        "limit": 1000,
+        "currency": currency,
+        "limit": int(limit),
         "one_way": "true" if one_way else "false",
         "token": active_token,
     }
     if not one_way and return_month:
         params["return_at"] = return_month
+    if direct:
+        params["direct"] = "true"
+    if int(page) > 1:
+        params["page"] = int(page)
     last_error = None
     for attempt in range(3):
         try:
@@ -367,6 +391,10 @@ def fetch(
         except RuntimeError:
             raise
         except Exception as e:
+            # HTTP 400 (например, интервал >30 дн для точной пары дат) — не тратим время на ретраи
+            status = getattr(e, "code", None) or getattr(getattr(e, "response", None), "status_code", None)
+            if status == 400:
+                return []
             last_error = e
             print(f"[!] {origin}->{destination} {depart_month}->{return_month}, попытка {attempt + 1}: {e}",
                   file=sys.stderr)
@@ -470,6 +498,7 @@ def collect(
     one_way: bool = False,
     delay: float = 0.3,
     raise_on_all_failed: bool = False,
+    include_split_ow: bool = True,
 ) -> list[dict]:
     active_origins = [o.upper().strip() for o in (origins if origins is not None else ORIGINS) if o]
 
@@ -497,17 +526,99 @@ def collect(
             dep_to + timedelta(days=stay_max_days),
         )
 
+    direct_only = (int(max_transfers) == 0)
+    drill_delay = min(float(delay), 0.05) if delay > 0 else 0.0
+
     seen, results = set(), []
+    best_rt_price_by_pair: dict[tuple[str, str, date, date], int] = {}
     total_calls = 0
     failed_calls = 0
     last_error = None
     dns_blocked = False
+
+    def _process_tickets(raw_items, origin, dest_code, eclipsed_pairs):
+        for t in raw_items or ():
+            try:
+                dep = parse_dt(t["departure_at"])
+                ret = None if one_way else parse_dt(t["return_at"])
+            except (KeyError, ValueError, TypeError):
+                continue
+
+            if not (dep_from <= dep.date() <= dep_to):
+                continue
+            if one_way:
+                stay = 0
+            else:
+                stay = (ret.date() - dep.date()).days
+                if not (stay_min_days <= stay <= stay_max_days):
+                    continue
+
+            price_val = t.get("price", 10**9)
+            transfers_to = int(t.get("transfers", 0) or 0)
+            transfers_back = 0 if one_way else int(t.get("return_transfers", 0) or 0)
+            dur_to, dur_back = extract_leg_durations_hours(t, one_way=one_way)
+
+            # В месячном запросе Travelpayouts возвращает только 1 самый дешёвый билет на пару дат:
+            # если это билет с 2+ пересадками или долгой стыковкой, он часто скрывает вариант с ≤1 пересадкой.
+            if (
+                not one_way
+                and stay <= 30
+                and price_val <= int(max_price * 1.15)
+                and (max(transfers_to, transfers_back) > max_transfers or max(dur_to, dur_back) > max_duration_hours)
+            ):
+                pair = (dep.date(), ret.date())
+                prev_p = eclipsed_pairs.get(pair)
+                if prev_p is None or price_val < prev_p:
+                    eclipsed_pairs[pair] = price_val
+
+            if price_val > max_price:
+                continue
+            if max(transfers_to, transfers_back) > max_transfers:
+                continue
+            if max(dur_to, dur_back) > max_duration_hours:
+                continue
+
+            ret_raw = "" if one_way else t.get("return_at", "")
+            key = (origin, dest_code, t["departure_at"], ret_raw, price_val, t.get("airline"))
+            if key in seen:
+                continue
+            seen.add(key)
+
+            dep_str = dep.strftime("%Y-%m-%d %H:%M")
+            ret_str = "" if one_way else ret.strftime("%Y-%m-%d %H:%M")
+            if not one_way:
+                p_key = (origin, dest_code, dep.date(), ret.date())
+                prev_best = best_rt_price_by_pair.get(p_key)
+                if prev_best is None or price_val < prev_best:
+                    best_rt_price_by_pair[p_key] = price_val
+
+            results.append({
+                "origin": origin,
+                "destination": dest_code,
+                "one_way": bool(one_way),
+                "split_ticket": False,
+                "price": price_val,
+                "airline": t.get("airline", ""),
+                "depart": dep_str,
+                "return": ret_str,
+                "stay_days": stay,
+                "transfers_to": transfers_to,
+                "transfers_back": transfers_back,
+                "hours_to": round(dur_to, 1),
+                "hours_back": round(dur_back, 1),
+                "link": "https://www.aviasales.ru" + t["link"] if t.get("link") else "",
+                "trip_link": build_trip_link(origin, dest_code, dep_str, ret_str, currency),
+            })
+
     for origin in active_origins:
         if dns_blocked:
             break
         for dest_code in active_destinations:
             if dns_blocked:
                 break
+            eclipsed_pairs: dict[tuple[date, date], int] = {}
+
+            # Слой 1: Месячные запросы (+2-я страница, если 1-я упёрлась в лимит 100)
             for dm in depart_months:
                 if dns_blocked:
                     break
@@ -523,6 +634,7 @@ def collect(
                             currency=currency,
                             one_way=one_way,
                             raise_on_error=raise_on_all_failed,
+                            direct=direct_only,
                         )
                     except Exception as e:
                         failed_calls += 1
@@ -531,59 +643,247 @@ def collect(
                         if "DNS заблокировал" in str(e):
                             dns_blocked = True
                             break
-                    for t in raw_items:
+                    _process_tickets(raw_items, origin, dest_code, eclipsed_pairs)
+
+                    if not dns_blocked and len(raw_items) >= 95:
+                        try:
+                            page2 = fetch(
+                                origin,
+                                dm,
+                                rm,
+                                token=token,
+                                destination=dest_code,
+                                currency=currency,
+                                one_way=one_way,
+                                raise_on_error=False,
+                                direct=direct_only,
+                                limit=100,
+                                page=2,
+                            )
+                            _process_tickets(page2, origin, dest_code, eclipsed_pairs)
+                        except Exception:
+                            pass
+
+                    if delay > 0:
+                        time.sleep(delay)  # не долбим API
+
+            if dns_blocked or one_way:
+                continue
+
+            # Слой 2a: При узком окне вылета (<=7 дней) запрашиваем конкретные дни вылета
+            # (месячный запрос часто отсекает нужные дни из-за лимита 100 на весь месяц)
+            dep_span_days = (dep_to - dep_from).days + 1
+            if dep_span_days <= 7:
+                for offset in range(dep_span_days):
+                    d_iso = (dep_from + timedelta(days=offset)).isoformat()
+                    for rm in return_months:
+                        try:
+                            day_items = fetch(
+                                origin,
+                                d_iso,
+                                rm,
+                                token=token,
+                                destination=dest_code,
+                                currency=currency,
+                                one_way=False,
+                                raise_on_error=False,
+                                direct=direct_only,
+                                limit=100,
+                            )
+                        except Exception:
+                            day_items = []
+                        _process_tickets(day_items, origin, dest_code, eclipsed_pairs)
+                        if drill_delay > 0:
+                            time.sleep(drill_delay)
+
+            # Слой 2b: Точный запрос пар (YYYY-MM-DD, YYYY-MM-DD) с длительностью <=30 дн
+            # (раскрывает до 30 вариантов на пару дат, включая 1-пересадочные рейсы,
+            # которые в месячном кэше были скрыты более дешёвым 2-пересадочным билетом)
+            max_exact_stay = min(stay_max_days, 30)
+            if stay_min_days <= max_exact_stay:
+                ordered_pairs: list[tuple[date, date]] = []
+                queued_pairs: set[tuple[date, date]] = set()
+                # Сначала проверяем «затенённые» пары из слоёв 1 и 2a
+                for pair, _ in sorted(eclipsed_pairs.items(), key=lambda kv: kv[1]):
+                    if pair not in queued_pairs:
+                        ordered_pairs.append(pair)
+                        queued_pairs.add(pair)
+                # Затем добиваем остальные пары из окна пользователя (в пределах бюджета 20 запросов на маршрут)
+                if len(ordered_pairs) < 20 and dep_span_days <= 10:
+                    for offset in range(dep_span_days):
+                        d_obj = dep_from + timedelta(days=offset)
+                        for s_days in range(stay_min_days, max_exact_stay + 1):
+                            r_obj = d_obj + timedelta(days=s_days)
+                            pair = (d_obj, r_obj)
+                            if pair in queued_pairs or (origin, dest_code, d_obj, r_obj) in best_rt_price_by_pair:
+                                continue
+                            ordered_pairs.append(pair)
+                            queued_pairs.add(pair)
+                            if len(ordered_pairs) >= 20:
+                                break
+                        if len(ordered_pairs) >= 20:
+                            break
+
+                for d_obj, r_obj in ordered_pairs[:20]:
+                    try:
+                        pair_items = fetch(
+                            origin,
+                            d_obj.isoformat(),
+                            r_obj.isoformat(),
+                            token=token,
+                            destination=dest_code,
+                            currency=currency,
+                            one_way=False,
+                            raise_on_error=False,
+                            direct=direct_only,
+                            limit=30,
+                        )
+                    except Exception:
+                        pair_items = []
+                    _process_tickets(pair_items, origin, dest_code, eclipsed_pairs)
+                    if drill_delay > 0:
+                        time.sleep(drill_delay)
+
+            # Слой 3: Сборные маршруты (2 отдельных билета в одну сторону туда + обратно,
+            # как это делает живой поиск Aviasales/Trip.com, например 3U туда + CA обратно)
+            if include_split_ow:
+                ow_out: list[dict] = []
+                ow_in: list[dict] = []
+                for dm in depart_months:
+                    try:
+                        out_raw = fetch(
+                            origin,
+                            dm,
+                            "",
+                            token=token,
+                            destination=dest_code,
+                            currency=currency,
+                            one_way=True,
+                            raise_on_error=False,
+                            direct=direct_only,
+                            limit=100,
+                        )
+                    except Exception:
+                        out_raw = []
+                    for t in out_raw or ():
+                        if t.get("return_at"):
+                            continue  # пропускаем RT-объекты, чтобы не путать с OW
                         try:
                             dep = parse_dt(t["departure_at"])
-                            ret = None if one_way else parse_dt(t["return_at"])
-                        except (KeyError, ValueError):
+                        except (KeyError, ValueError, TypeError):
                             continue
-
                         if not (dep_from <= dep.date() <= dep_to):
                             continue
-                        if one_way:
-                            stay = 0
-                        else:
-                            stay = (ret.date() - dep.date()).days
-                            if not (stay_min_days <= stay <= stay_max_days):
+                        tr = int(t.get("transfers", 0) or 0)
+                        if tr > max_transfers:
+                            continue
+                        dur_h, _ = extract_leg_durations_hours(t, one_way=True)
+                        if dur_h > max_duration_hours:
+                            continue
+                        p = t.get("price", 10**9)
+                        if p >= max_price:
+                            continue
+                        ow_out.append({
+                            "dt": dep, "price": p, "transfers": tr,
+                            "hours": dur_h, "airline": t.get("airline", ""),
+                            "link": t.get("link", ""),
+                        })
+                    if drill_delay > 0:
+                        time.sleep(drill_delay)
+
+                if ow_out:
+                    ret_min_d = dep_from + timedelta(days=stay_min_days)
+                    ret_max_d = dep_to + timedelta(days=stay_max_days)
+                    for rm in return_months:
+                        try:
+                            in_raw = fetch(
+                                dest_code,
+                                rm,
+                                "",
+                                token=token,
+                                destination=origin,
+                                currency=currency,
+                                one_way=True,
+                                raise_on_error=False,
+                                direct=direct_only,
+                                limit=100,
+                            )
+                        except Exception:
+                            in_raw = []
+                        for t in in_raw or ():
+                            if t.get("return_at"):
                                 continue
-                        if t.get("price", 10**9) > max_price:
+                            try:
+                                ret_dt = parse_dt(t["departure_at"])
+                            except (KeyError, ValueError, TypeError):
+                                continue
+                            if not (ret_min_d <= ret_dt.date() <= ret_max_d):
+                                continue
+                            tr = int(t.get("transfers", 0) or 0)
+                            if tr > max_transfers:
+                                continue
+                            dur_h, _ = extract_leg_durations_hours(t, one_way=True)
+                            if dur_h > max_duration_hours:
+                                continue
+                            p = t.get("price", 10**9)
+                            if p >= max_price:
+                                continue
+                            ow_in.append({
+                                "dt": ret_dt, "price": p, "transfers": tr,
+                                "hours": dur_h, "airline": t.get("airline", ""),
+                                "link": t.get("link", ""),
+                            })
+                        if drill_delay > 0:
+                            time.sleep(drill_delay)
+
+                for leg_out in ow_out:
+                    for leg_in in ow_in:
+                        stay = (leg_in["dt"].date() - leg_out["dt"].date()).days
+                        if not (stay_min_days <= stay <= stay_max_days):
+                            continue
+                        total_price = int(leg_out["price"]) + int(leg_in["price"])
+                        if total_price > max_price:
+                            continue
+                        p_key = (origin, dest_code, leg_out["dt"].date(), leg_in["dt"].date())
+                        existing_rt = best_rt_price_by_pair.get(p_key)
+                        if existing_rt is not None and existing_rt <= total_price:
                             continue
 
-                        transfers_to = t.get("transfers", 0)
-                        transfers_back = 0 if one_way else t.get("return_transfers", 0)
-                        if max(transfers_to, transfers_back) > max_transfers:
-                            continue
-
-                        dur_to, dur_back = extract_leg_durations_hours(t, one_way=one_way)
-                        if max(dur_to, dur_back) > max_duration_hours:
-                            continue
-
-                        ret_raw = "" if one_way else t.get("return_at", "")
-                        key = (origin, dest_code, t["departure_at"], ret_raw, t["price"], t.get("airline"))
+                        al_out = leg_out["airline"]
+                        al_in = leg_in["airline"]
+                        combo_airline = (
+                            f"{al_out}+{al_in}" if (al_out and al_in and al_out != al_in)
+                            else (al_out or al_in)
+                        )
+                        dep_str = leg_out["dt"].strftime("%Y-%m-%d %H:%M")
+                        ret_str = leg_in["dt"].strftime("%Y-%m-%d %H:%M")
+                        key = (origin, dest_code, dep_str, ret_str, total_price, combo_airline, "split")
                         if key in seen:
                             continue
                         seen.add(key)
 
-                        dep_str = dep.strftime("%Y-%m-%d %H:%M")
-                        ret_str = "" if one_way else ret.strftime("%Y-%m-%d %H:%M")
+                        best_rt_price_by_pair[p_key] = total_price
                         results.append({
                             "origin": origin,
                             "destination": dest_code,
-                            "one_way": bool(one_way),
-                            "price": t["price"],
-                            "airline": t.get("airline", ""),
+                            "one_way": False,
+                            "split_ticket": True,
+                            "price": total_price,
+                            "price_out": int(leg_out["price"]),
+                            "price_back": int(leg_in["price"]),
+                            "airline": combo_airline,
                             "depart": dep_str,
                             "return": ret_str,
                             "stay_days": stay,
-                            "transfers_to": transfers_to,
-                            "transfers_back": transfers_back,
-                            "hours_to": round(dur_to, 1),
-                            "hours_back": round(dur_back, 1),
-                            "link": "https://www.aviasales.ru" + t["link"] if t.get("link") else "",
+                            "transfers_to": leg_out["transfers"],
+                            "transfers_back": leg_in["transfers"],
+                            "hours_to": round(leg_out["hours"], 1),
+                            "hours_back": round(leg_in["hours"], 1),
+                            "link": build_aviasales_search_link(origin, dest_code, dep_str, ret_str),
+                            "link_out": ("https://www.aviasales.ru" + leg_out["link"]) if leg_out["link"] else "",
+                            "link_back": ("https://www.aviasales.ru" + leg_in["link"]) if leg_in["link"] else "",
                             "trip_link": build_trip_link(origin, dest_code, dep_str, ret_str, currency),
                         })
-                    if delay > 0:
-                        time.sleep(delay)  # не долбим API
 
     if raise_on_all_failed and total_calls > 0 and failed_calls == total_calls and last_error is not None:
         raise RuntimeError(str(last_error)) from last_error

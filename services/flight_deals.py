@@ -4,6 +4,7 @@ import re
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from datetime import date, timedelta
 
 import config as app_config
 from flight_finder import flight_finder
@@ -160,6 +161,173 @@ def _matches_keywords(text, keywords):
         if kw and re.search(rf"(?<!\w){re.escape(str(kw).lower())}", hay):
             return True
     return False
+
+
+_MONTH_PATTERNS = (
+    (1, r"январ[ьяею]?"),
+    (2, r"феврал[ьяею]?"),
+    (3, r"март[аеу]?"),
+    (4, r"апрел[ьяею]?"),
+    (5, r"ма[йяюе](?![а-яa-z])"),
+    (6, r"июн[ьяею]?"),
+    (7, r"июл[ьяею]?"),
+    (8, r"август[аеу]?"),
+    (9, r"сентябр[ьяею]?"),
+    (10, r"октябр[ьяею]?"),
+    (11, r"ноябр[ьяею]?"),
+    (12, r"декабр[ьяею]?"),
+)
+_MONTH_TOKEN_RE = re.compile(
+    r"(?<!\w)(" + "|".join(f"(?P<m{num}>{pat})" for num, pat in _MONTH_PATTERNS) + r")",
+    re.IGNORECASE,
+)
+_MONTH_RANGE_SEP_RE = re.compile(r"^\s*(?:по|до|[-–—]|и\s+до)\s*$", re.IGNORECASE)
+_ISO_DATE_RE = re.compile(r"(?<!\d)(202\d)-(\d{2})-(\d{2})(?!\d)")
+_DMY_DATE_RE = re.compile(r"(?<!\d)(\d{1,2})\.(\d{2})(?:\.(202\d))?(?!\d)")
+_YEAR_RE = re.compile(r"(?<!\d)(202[4-9])(?!\d)")
+_BURNING_NOW_WORDS = (
+    "сегодня", "завтра", "послезавтра", "в ближайшие дни",
+    "в ночь", "на этой неделе", "уже завтра",
+)
+_OPEN_DATE_WORDS = (
+    "круглый год", "весь год", "на все даты", "любые даты", "на весь сезон",
+)
+_SEASON_MONTHS = {
+    "зим": {12, 1, 2},
+    "весн": {3, 4, 5},
+    "лет": {6, 7, 8},
+    "осен": {9, 10, 11},
+}
+
+
+def _parse_iso_date(val):
+    if not val:
+        return None
+    if isinstance(val, date):
+        return val
+    try:
+        return date.fromisoformat(str(val).strip()[:10])
+    except Exception:
+        return None
+
+
+def deal_matches_dates(
+    deal,
+    depart_from=None,
+    depart_to=None,
+    stay_max_days=0,
+    one_way=False,
+    margin_days=10,
+    today=None,
+):
+    """
+    Проверяет, подходит ли акция под выбранные пользователем даты поездки.
+    Возвращает:
+      - True: даты акции явно попадают в окно поездки (±margin_days)
+      - False: акция явно относится к другим датам/месяцам (например, вылет завтра/в декабре, когда поездка в феврале)
+      - None: в акции не указано жёсткое ограничение по датам (например, общий промокод)
+    """
+    d_from = _parse_iso_date(depart_from)
+    if d_from is None:
+        return None
+    d_to = _parse_iso_date(depart_to) or d_from
+    if d_to < d_from:
+        d_to = d_from
+
+    win_start = d_from - timedelta(days=int(margin_days))
+    ret_end = d_to if one_way else (d_to + timedelta(days=max(0, int(stay_max_days or 0))))
+    win_end = ret_end + timedelta(days=int(margin_days))
+
+    # 1. Официальные спецпредложения Travelpayouts имеют точную дату вылета в published_at
+    if deal.get("kind") == "special_offer":
+        offer_d = _parse_iso_date(deal.get("published_at"))
+        if offer_d is not None:
+            return win_start <= offer_d <= win_end
+
+    # Собираем множество целевых месяцев и лет окна поездки
+    target_months = set()
+    target_years = set()
+    cur = date(win_start.year, win_start.month, 1)
+    while cur <= win_end:
+        target_months.add(cur.month)
+        target_years.add(cur.year)
+        cur = date(cur.year + (cur.month // 12), cur.month % 12 + 1, 1)
+
+    hay = f"{deal.get('title', '')} {deal.get('text', '')}".lower()
+    if any(w in hay for w in _OPEN_DATE_WORDS):
+        return True
+
+    # 2. Явные даты YYYY-MM-DD в тексте
+    iso_dates = []
+    for y, m, d in _ISO_DATE_RE.findall(hay):
+        try:
+            iso_dates.append(date(int(y), int(m), int(d)))
+        except ValueError:
+            pass
+    if iso_dates:
+        if any(win_start <= dt <= win_end for dt in iso_dates):
+            return True
+
+    # 3. Упомянутые месяцы (включая диапазоны «с декабря по март», «январь — апрель»)
+    month_hits = []
+    for match in _MONTH_TOKEN_RE.finditer(hay):
+        for num in range(1, 13):
+            if match.group(f"m{num}"):
+                month_hits.append((match.start(), match.end(), num))
+                break
+
+    mentioned_months = {num for _, _, num in month_hits}
+    for i in range(len(month_hits) - 1):
+        _, end1, m1 = month_hits[i]
+        start2, _, m2 = month_hits[i + 1]
+        between = hay[end1:start2]
+        if _MONTH_RANGE_SEP_RE.match(between):
+            m = m1
+            for _ in range(12):
+                mentioned_months.add(m)
+                if m == m2:
+                    break
+                m = (m % 12) + 1
+
+    # Даты формата DD.MM / DD.MM.YYYY
+    for d_s, m_s, y_s in _DMY_DATE_RE.findall(hay):
+        dd, mm = int(d_s), int(m_s)
+        if 1 <= dd <= 31 and 1 <= mm <= 12:
+            if y_s:
+                try:
+                    dt = date(int(y_s), mm, dd)
+                    if win_start <= dt <= win_end:
+                        return True
+                    mentioned_months.add(mm)
+                except ValueError:
+                    pass
+            else:
+                mentioned_months.add(mm)
+
+    # 4. Проверка «горящих прямо сейчас» билетов (сегодня/завтра/в ночь), если поездка не скоро
+    ref_today = today or date.today()
+    if win_start > ref_today and any(w in hay for w in _BURNING_NOW_WORDS):
+        if not (mentioned_months & target_months):
+            return False
+
+    # 5. Явное несовпадение года (например, «обзор за 29 ноября 2026» при поездке в 2027)
+    explicit_years = {int(y) for y in _YEAR_RE.findall(hay)}
+    if explicit_years and not (explicit_years & target_years):
+        return False
+
+    # 6. Если в тексте указаны конкретные месяцы — проверяем пересечение с окном поездки
+    if mentioned_months:
+        return bool(mentioned_months & target_months)
+
+    # Если конкретных дат нет, но указан сезон («зимой», «весной»)
+    for stem, months_set in _SEASON_MONTHS.items():
+        if re.search(rf"(?<!\w){stem}[а-я]*", hay):
+            return bool(months_set & target_months)
+
+    # 7. Если дат нет (например, общий промокод или открытая акция) — допускаем к ИИ-оценке
+    if iso_dates:
+        return False
+    return None
 
 
 class FlightDealsFetcher:
@@ -363,8 +531,9 @@ class FlightDealsFetcher:
         return results
 
     def fetch_all(self, token, origins, destinations, currency="rub",
-                  only_my_routes=True, custom_airports=None):
-        """Собирает, дедуплицирует и (при only_my_routes=True) отбирает акции строго по направлению."""
+                  only_my_routes=True, custom_airports=None,
+                  depart_from=None, depart_to=None, stay_max_days=0, one_way=False):
+        """Собирает, дедуплицирует и (при only_my_routes=True) отбирает акции по направлению и датам."""
         combined = []
         combined.extend(
             self.fetch_special_offers(
@@ -396,9 +565,20 @@ class FlightDealsFetcher:
             is_universal_promo = bool(item.get("promo_code")) or any(
                 pw in hay.lower() for pw in _UNIVERSAL_PROMO_WORDS
             )
-            item["matches_route"] = is_match
+            date_match = deal_matches_dates(
+                item,
+                depart_from=depart_from,
+                depart_to=depart_to,
+                stay_max_days=stay_max_days,
+                one_way=one_way,
+            )
+            item["matches_dates"] = date_match
+            item["matches_route"] = bool(is_match and (date_match is not False))
 
-            if only_my_routes and not (is_match or is_universal_promo):
-                continue
+            if only_my_routes:
+                if not (is_match or is_universal_promo):
+                    continue
+                if date_match is False:
+                    continue
             deduped.append(item)
         return deduped

@@ -803,7 +803,8 @@ def _render_flights_results_table(results, default_dest="SGN"):
         r_price = f"{int(r['price']):,} ₽".replace(",", " ")
         r_dest = r.get("destination", default_dest)
         route_cell = f"{escape(str(r['origin']))} → {escape(str(r_dest))}"
-        airline_cell = escape(str(r.get("airline") or "—"))
+        airline_raw = escape(str(r.get("airline") or "—"))
+        airline_cell = f"🧩 {airline_raw}" if r.get("split_ticket") else airline_raw
         dep_cell = escape(str(r.get("depart", ""))[:16])
         is_ow = bool(r.get("one_way")) or not r.get("return")
         ret_cell = "—" if is_ow else escape(str(r.get("return", ""))[:16])
@@ -1265,7 +1266,14 @@ def render_flights_menu(summary, sub_menu=None):
         if is_one_way:
             lines.append("<p>➡️ <i>Выбран поиск только в одну сторону — обратный вылет и длительность пребывания не учитываются.</i></p>")
         else:
+            from datetime import timedelta as _td
+            d_to_obj = _date.fromisoformat(dep_to_str)
+            ret_from_str = (d_from_obj + _td(days=int(summary["stay_min_days"]))).isoformat()
+            ret_to_str = (d_to_obj + _td(days=int(summary["stay_max_days"]))).isoformat()
             lines.append("<h4>🏝 Длительность поездки (дней)</h4>")
+            lines.append(
+                f"<p>🔙 Обратный вылет: <b>{escape(ret_from_str)} — {escape(ret_to_str)}</b></p>"
+            )
             stay_label = f"{summary['stay_min_days']}–{summary['stay_max_days']} дн."
             lines.append(_btn_row([
                 _btn("➖ 5д", "/flights:stay_shift:-5"),
@@ -1279,7 +1287,7 @@ def render_flights_menu(summary, sub_menu=None):
                 ("7–10 дн", 7, 10),
                 ("12–16 дн", 12, 16),
                 ("20–25 дн", 20, 25),
-                ("27–33 дн", 27, 33),
+                ("25–33 дн", 25, 33),
             ]
             lines.append(_btn_row([
                 _btn(
@@ -1304,7 +1312,10 @@ def render_flights_menu(summary, sub_menu=None):
             if (not only_my or d.get("matches_route"))
         ]
         if only_my:
-            lines.append(f"<h4>🔥 Скидки по направлению: {escape(dest_label)}</h4>")
+            lines.append(
+                f"<h4>🔥 Скидки по направлению: {escape(dest_label)} "
+                f"({escape(summary['depart_from'])} .. {escape(summary['depart_to'])})</h4>"
+            )
         else:
             lines.append("<h4>🔥 Все горящие скидки и акции</h4>")
 
@@ -1325,9 +1336,9 @@ def render_flights_menu(summary, sub_menu=None):
             lines.append(_render_deals_table(visible_deals[:10]))
         elif not summary.get("is_checking_deals"):
             empty_hint = (
-                "По выбранному маршруту пока нет свежих акций — переключите фильтр на «Все скидки» или нажмите «Проверить скидки»."
+                "По выбранному направлению и датам пока нет свежих акций — переключите фильтр на «🌍 Все горящие скидки» или нажмите «🔄 Проверить скидки»."
                 if only_my
-                else "Нажмите «🔄 Проверить скидки» — бот соберёт акции с Aviasales, Vandrouki, Pirates и Telegram-каналов."
+                else "Нажмите «🔄 Проверить скидки» — бот соберёт акции с Aviasales, Vandrouki, TravelRadar и Telegram-каналов."
             )
             lines.append(f"<p>{empty_hint}</p>")
 
@@ -1357,7 +1368,7 @@ def render_flights_menu(summary, sub_menu=None):
         ], align="center"))
 
         filter_btn = _btn(
-            "🎯 Только мои маршруты" if only_my else "🌍 Все горящие скидки",
+            "🎯 Маршрут и даты" if only_my else "🌍 Все горящие скидки",
             "/flights:deals_filter",
             "success" if only_my else None,
         )
@@ -1401,8 +1412,13 @@ def render_flights_menu(summary, sub_menu=None):
     results = summary.get("last_results") or []
     if results:
         lines.append(_render_flights_results_table(results, default_dest=dests[0]))
+        has_split = any(r.get("split_ticket") for r in results)
+        split_note = (
+            " <b>🧩</b> — сборный маршрут из 2 отдельных билетов туда и обратно."
+            if has_split else ""
+        )
         lines.append(
-            "<p>💡 <i>API отдаёт цены из кэша поиска (за последние 48ч). "
+            f"<p>💡 <i>API ищет прямые RT-тарифы, точные пары дат и сборные 2×OW маршруты.{split_note} "
             "Проверяйте обе ссылки: на китайских авиакомпаниях цена на <b>Trip.com</b> "
             "часто на 10–15 тыс. ₽ ниже, чем у агентств на Aviasales.</i></p>"
         )
