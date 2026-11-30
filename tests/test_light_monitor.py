@@ -914,6 +914,46 @@ class RichUIDesignTestCase(unittest.TestCase):
                 cb = unescape(raw_cb)
                 self.assertLessEqual(len(cb.encode("utf-8")), 64, cb)
 
+    def test_delete_notification_retries_and_does_not_fake_true_via_ha(self):
+        import tempfile
+        import urllib.request
+        from unittest.mock import patch
+        from core.store import Store
+        from core.telegram_api import TelegramAPI
+        from services.light_monitor import LightMonitor
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            app = FakeApp()
+            store = Store(app, path=os.path.join(tmpdir, "state.json"))
+            api = TelegramAPI(app, store=store)
+            api.bot_token = "tok"
+            api.chat_id = -100123
+
+            # Сетевой сбой при прямом deleteMessage -> 2 попытки, НЕ падает в HA с ложным True
+            with patch("core.telegram_api.time.sleep"):
+                with patch.object(urllib.request, "urlopen", side_effect=OSError("SSL EOF")) as mock_open:
+                    ok = api.delete_notification(839)
+            self.assertFalse(ok)
+            self.assertEqual(mock_open.call_count, 2)
+            self.assertFalse(any(s == "telegram_bot/delete_message" for s, _ in app.service_calls))
+
+            # В режиме без bot_token проверяется ошибка в ответе HA call_service
+            api_ha = TelegramAPI(app, store=store)
+            api_ha.bot_token = None
+            api_ha.chat_id = -100123
+            with patch.object(app, "call_service", return_value={"success": False, "error": "Timed out"}):
+                self.assertFalse(api_ha.delete_notification(840))
+
+            # Осиротевшее уведомление при временной ошибке удаления ставится в очередь reconcile
+            tg = FakeTelegram(store)
+            tg.delete_ok = False
+            monitor = LightMonitor(app, tg, store=store)
+            monitor._delete_untracked_callback_message(999)
+            self.assertEqual(monitor.notifications.get("999"), [])
+            tg.delete_ok = True
+            monitor.reconcile()
+            self.assertNotIn("999", monitor.notifications)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -852,14 +852,17 @@ def render_flights_report_html(summary):
         '<table bordered compact>',
         f"<tr><td><b>Вылет туда</b></td><td>{escape(summary['depart_from'])} — {escape(summary['depart_to'])}</td></tr>",
         f"<tr><td><b>Формат</b></td><td>{trip_mode_str}</td></tr>",
-        f"<tr><td><b>Бюджет</b></td><td>до {price_fmt} ₽ (пересадок ≤ {summary['max_transfers']})</td></tr>",
+        f"<tr><td><b>Бюджет</b></td><td>до {price_fmt} ₽ (пересадок ≤ {summary['max_transfers']}, в пути ≤ {summary.get('max_duration_hours', 24)} ч)</td></tr>",
         "</table>",
     ]
 
+    if summary.get("last_error"):
+        lines.append(f"<blockquote>⚠️ <b>Ошибка поиска:</b> {escape(str(summary['last_error']))}</blockquote>")
+
     results = summary.get("last_results") or []
-    if not results:
+    if not results and not summary.get("last_error"):
         lines.append("<p>😔 <b>Под заданные условия билетов не найдено.</b></p>")
-    else:
+    elif results:
         lines.append(
             f"<p>Найдено вариантов: <b>{summary['last_total']}</b> "
             f"(лучшие {len(results)}):</p>"
@@ -1195,7 +1198,7 @@ def render_flights_menu(summary, sub_menu=None):
     if summary["is_searching"]:
         lines.append("<p>⏳ <b>Идёт поиск билетов...</b></p>")
     elif summary["last_error"]:
-        lines.append(f"<p>⚠️ <b>Ошибка:</b> {escape(str(summary['last_error']))}</p>")
+        lines.append(f"<blockquote>⚠️ <b>Ошибка:</b> {escape(str(summary['last_error']))}</blockquote>")
     elif summary["last_check"]:
         counts = summary.get("last_counts_by_dest") or {}
         counts_str = ""
@@ -1247,6 +1250,7 @@ def render_flights_menu(summary, sub_menu=None):
         _btn("≤ 3 пер.", "/flights:transfers:3", "primary" if cur_tr == 3 else None),
     ], align="center"))
     lines.append(_btn_row([
+        _btn("≤ 16 ч", "/flights:duration:16", "primary" if cur_dur == 16 else None),
         _btn("≤ 24 ч", "/flights:duration:24", "primary" if cur_dur == 24 else None),
         _btn("≤ 36 ч", "/flights:duration:36", "primary" if cur_dur == 36 else None),
         _btn("≤ 48 ч", "/flights:duration:48", "primary" if cur_dur == 48 else None),

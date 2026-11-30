@@ -1,5 +1,6 @@
 import json
 import socket
+import time
 import urllib.error
 import urllib.request
 from config import TELEGRAM_CONFIG
@@ -48,32 +49,41 @@ class TelegramAPI:
 
     # ───────────── Прямые вызовы Telegram Bot API (стандартное подключение) ─────────────
 
-    def _tg_api(self, method, payload, timeout=5, quiet=False):
+    def _tg_api(self, method, payload, timeout=8, quiet=False, retries=2):
         """
         Выполняет стандартный HTTP-запрос к Telegram Bot API через urllib.request.urlopen.
+        Повторяет попытку при кратковременных сетевых/TLS сбоях (но не при HTTP-ответах Telegram).
         """
         if not self.bot_token:
             return None
         url = f"https://api.telegram.org/bot{self.bot_token}/{method}"
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                result = json.loads(resp.read().decode("utf-8"))
-                self.app.log(f"[OK] Telegram API {method} OK")
-                return result
-        except urllib.error.HTTPError as e:
-            body = e.read().decode("utf-8", errors="replace")
-            if not quiet:
-                self.app.log(f"[ERROR] Telegram API error {e.code} for {method}: {body}")
+        attempts = max(1, int(retries))
+        last_error = None
+
+        for attempt in range(attempts):
+            req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
             try:
-                return json.loads(body)
-            except Exception:
-                return {"ok": False, "error_code": e.code, "description": body}
-        except Exception as e:
-            if not quiet:
-                self.app.log(f"[ERROR] Telegram API call {method} failed: {e}")
-            return None
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    result = json.loads(resp.read().decode("utf-8"))
+                    self.app.log(f"[OK] Telegram API {method} OK")
+                    return result
+            except urllib.error.HTTPError as e:
+                body = e.read().decode("utf-8", errors="replace")
+                if not quiet:
+                    self.app.log(f"[ERROR] Telegram API error {e.code} for {method}: {body}")
+                try:
+                    return json.loads(body)
+                except Exception:
+                    return {"ok": False, "error_code": e.code, "description": body}
+            except Exception as e:
+                last_error = e
+                if attempt + 1 < attempts:
+                    time.sleep(0.3)
+
+        if not quiet:
+            self.app.log(f"[ERROR] Telegram API call {method} failed: {last_error}")
+        return None
 
     def _build_inline_markup(self, inline_keyboard):
         """Преобразует список кнопок в формат InlineKeyboardMarkup."""
@@ -296,20 +306,28 @@ class TelegramAPI:
             self.app.log(f"Error sending notification: {e}")
         return None
 
+    @staticmethod
+    def _ha_service_ok(response):
+        """Проверяет, не вернул ли AppDaemon call_service явную ошибку Home Assistant."""
+        if isinstance(response, dict):
+            if response.get("success") is False or response.get("error"):
+                return False
+        return True
+
     def edit_notification(self, message_id, text, inline_keyboard=None, parse_mode="html", rich_html=None):
         """Редактирует уведомление. Возвращает True при успехе."""
-        if rich_html and self.bot_token and self.chat_id:
-            status = self._edit_rich_message(
-                message_id,
-                inline_keyboard=inline_keyboard,
-                rich_html=rich_html,
-            )
-            if status is True:
-                return True
-            if status == "missing":
-                return False
-
         if self.bot_token and self.chat_id:
+            if rich_html:
+                status = self._edit_rich_message(
+                    message_id,
+                    inline_keyboard=inline_keyboard,
+                    rich_html=rich_html,
+                )
+                if status is True:
+                    return True
+                if status == "missing":
+                    return False
+
             payload = {
                 "chat_id": self.chat_id,
                 "message_id": message_id,
@@ -323,6 +341,7 @@ class TelegramAPI:
                 return True
             if result and "message is not modified" in str(result.get("description", "")).lower():
                 return True
+            return False
 
         kwargs = {
             "message_id": message_id,
@@ -333,8 +352,8 @@ class TelegramAPI:
         if self.chat_id:
             kwargs["chat_id"] = self.chat_id
         try:
-            self.app.call_service("telegram_bot/edit_message", **kwargs)
-            return True
+            response = self.app.call_service("telegram_bot/edit_message", **kwargs)
+            return self._ha_service_ok(response)
         except Exception as e:
             self.app.log(f"Failed to edit notification {message_id}: {e}")
             return False
@@ -344,13 +363,15 @@ class TelegramAPI:
         Удаляет уведомление.
         Возвращает True, если сообщения в чате больше нет (удалено сейчас
         или отсутствовало), и False, если удалить не удалось — тогда вызов
-        стоит повторить позже.
+        повторит reconcile().
         """
         if self.bot_token and self.chat_id:
             result = self._tg_api(
                 "deleteMessage",
                 {"chat_id": self.chat_id, "message_id": message_id},
+                timeout=8,
                 quiet=True,
+                retries=2,
             )
             if result and result.get("ok"):
                 self.app.log(f"[DEL] Deleted notification {message_id}")
@@ -366,15 +387,29 @@ class TelegramAPI:
                     return True
                 if "message can't be deleted" in description:
                     self.app.log(f"[DEL] Notification {message_id} too old to delete, clearing buttons")
-                    self.edit_notification(message_id, "✅ Свет выключен", inline_keyboard=[])
+                    self.edit_notification(
+                        message_id,
+                        "✅ Свет выключен",
+                        inline_keyboard=[],
+                        rich_html="<p>✅ <b>Свет выключен</b></p>",
+                    )
                     return True
                 self.app.log(f"[ERROR] Failed to delete notification {message_id}: {description}")
+                return False
+
+            self.app.log(
+                f"[WARN] Failed to delete notification {message_id} via Telegram API (network error), will retry"
+            )
+            return False
 
         try:
             kwargs = {"message_id": message_id}
             if self.chat_id:
                 kwargs["chat_id"] = self.chat_id
-            self.app.call_service("telegram_bot/delete_message", **kwargs)
+            response = self.app.call_service("telegram_bot/delete_message", **kwargs)
+            if not self._ha_service_ok(response):
+                self.app.log(f"[WARN] HA delete_message failed for {message_id}: {response}")
+                return False
             return True
         except Exception as e:
             self.app.log(f"Failed to delete notification {message_id}: {e}")
@@ -387,5 +422,5 @@ class TelegramAPI:
         payload = {"callback_query_id": callback_query_id}
         if text:
             payload["text"] = text
-        result = self._tg_api("answerCallbackQuery", payload, timeout=3, quiet=True)
+        result = self._tg_api("answerCallbackQuery", payload, timeout=3, quiet=True, retries=1)
         return bool(result and result.get("ok"))

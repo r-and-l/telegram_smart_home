@@ -377,6 +377,99 @@ class TestFlightMonitor(unittest.TestCase):
                 any(call[0] == "telegram_bot/edit_message" for call in self.app.services_called)
             )
 
+    def test_max_duration_16h_button_and_filter(self):
+        from flight_finder import flight_finder
+        from ui.rich_views import render_flights_menu
+
+        lm = LightMonitor(self.app, self.tg, store=self.store)
+        fm = FlightMonitor(self.app, self.tg, store=self.store)
+        mm = MenuManager(self.app, self.tg, light_monitor=lm, flight_monitor=fm)
+        auto = Automations(self.app, self.tg, mm)
+        router = Router(self.app, mm, lm, auto, self.tg, flight_monitor=fm)
+
+        router.inline_callback("telegram_callback", {"command": "/flights:duration:16", "chat_id": 12345}, {})
+        self.assertEqual(fm.max_duration_hours, 16)
+        html_out = render_flights_menu(fm.status_summary())
+        self.assertIn('/flights:duration:16', html_out)
+        self.assertIn('≤ 16 ч', html_out)
+
+        sample = [
+            {
+                "departure_at": "2027-01-28T10:00:00Z",
+                "return_at": "2027-02-25T10:00:00Z",
+                "price": 50000,
+                "airline": "SU",
+                "transfers": 0,
+                "return_transfers": 0,
+                "duration_to": 900,    # 15h -> fits <= 16h
+                "duration_back": 960,  # 16h -> fits <= 16h
+                "link": "/search/fast",
+            },
+            {
+                "departure_at": "2027-01-29T10:00:00Z",
+                "return_at": "2027-02-26T10:00:00Z",
+                "price": 42000,
+                "airline": "MU",
+                "transfers": 1,
+                "return_transfers": 1,
+                "duration_to": 1020,   # 17h -> exceeds 16h
+                "duration_back": 900,
+                "link": "/search/slow",
+            },
+        ]
+        fm.set_origins(["MOW"])
+        fm.set_destinations(["SGN"])
+        with patch("flight_finder.flight_finder.fetch", return_value=sample):
+            with patch.object(fm, "get_token", return_value="tok"):
+                rows = fm.run_search(send_report=False, async_run=False)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["airline"], "SU")
+        self.assertLessEqual(rows[0]["hours_to"], 16.0)
+        self.assertLessEqual(rows[0]["hours_back"], 16.0)
+
+    def test_dns_sinkhole_error_propagates_and_local_places_fallback(self):
+        import socket
+        from flight_finder import flight_finder
+        from ui.rich_views import render_flights_menu
+
+        fm = FlightMonitor(self.app, self.tg, store=self.store)
+        fm.set_origins(["MOW"])
+        fm.set_destinations(["SGN", "DAD"])
+
+        fake_sinkhole = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("0.0.0.0", 443))]
+        with patch("flight_finder.flight_finder._http_get_json", side_effect=ConnectionRefusedError("refused")):
+            with patch("flight_finder.flight_finder.socket.getaddrinfo", return_value=fake_sinkhole):
+                with patch.object(fm, "get_token", return_value="tok"):
+                    rows = fm.run_search(send_report=False, async_run=False)
+
+        self.assertEqual(rows, [])
+        self.assertIsNotNone(fm.last_error)
+        self.assertIn("DNS заблокировал", fm.last_error)
+        self.assertIn("0.0.0.0", fm.last_error)
+        html_out = render_flights_menu(fm.status_summary())
+        self.assertIn("<blockquote>⚠️ <b>Ошибка:</b>", html_out)
+
+        # Fallback-поиск аэропортов по встроенной БД при недоступности autocomplete API
+        with patch("flight_finder.flight_finder.requests", None):
+            with patch("urllib.request.urlopen", side_effect=OSError("refused")):
+                local_places = flight_finder.search_places("вьетнам")
+        codes = [p["code"] for p in local_places]
+        self.assertIn("SGN", codes)
+        self.assertIn("DAD", codes)
+
+    def test_text_chat_ignored_outside_airport_submenus(self):
+        lm = LightMonitor(self.app, self.tg, store=self.store)
+        fm = FlightMonitor(self.app, self.tg, store=self.store)
+        mm = MenuManager(self.app, self.tg, light_monitor=lm, flight_monitor=fm)
+        auto = Automations(self.app, self.tg, mm)
+        router = Router(self.app, mm, lm, auto, self.tg, flight_monitor=fm)
+
+        router.inline_callback("telegram_callback", {"command": "/menu:flights", "chat_id": 12345}, {})
+        with patch("flight_finder.flight_finder.search_places") as mock_places:
+            router.telegram_text("telegram_text", {"text": "обычное сообщение в чат", "chat_id": 12345, "id": 77}, {})
+            mock_places.assert_not_called()
+        self.assertEqual(fm.place_search_query, "")
+
 
 if __name__ == "__main__":
     unittest.main()

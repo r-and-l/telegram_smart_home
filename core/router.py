@@ -81,7 +81,7 @@ class Router:
         if not text or text.startswith("/") or not self.flight_monitor:
             return
         cur = self.menu_manager.current_menu or ""
-        if not cur.startswith("flights"):
+        if cur not in ("flights_origins", "flights_dest"):
             return
 
         self.telegram.update_chat_id(data.get("chat_id"))

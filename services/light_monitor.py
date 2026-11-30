@@ -421,6 +421,9 @@ class LightMonitor:
                     # Не удалось удалить — оставляем запись с пустым списком, следующая сверка повторит попытку
                     self.notifications[message_id] = []
                     self._save_notifications()
+                    self.app.log(
+                        f"[WARN] Failed to delete notification {message_id} for {entity}, queued for reconcile retry"
+                    )
                 continue
 
             self.notifications[message_id] = remaining
@@ -450,6 +453,7 @@ class LightMonitor:
                     self.app.log(f"Reconcile: removed stale notification {message_id}")
                 else:
                     self.notifications[message_id] = []
+                    self.app.log(f"[WARN] Reconcile: failed to delete stale notification {message_id}, will retry")
                 continue
 
             if still_on != entities:
@@ -498,7 +502,12 @@ class LightMonitor:
             return
         if callback_message_id == getattr(self.telegram, "main_message_id", None):
             return
-        self.telegram.delete_notification(int(callback_message_id))
+        if not self.telegram.delete_notification(int(callback_message_id)):
+            self.notifications[str(callback_message_id)] = []
+            self._save_notifications()
+            self.app.log(
+                f"[WARN] Failed to delete untracked notification {callback_message_id}, queued for reconcile retry"
+            )
 
     def turn_off(self, entity, callback_message_id=None):
         self.app.call_service("homeassistant/turn_off", entity_id=entity)

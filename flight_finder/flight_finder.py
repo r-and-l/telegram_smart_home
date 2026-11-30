@@ -18,6 +18,7 @@ import argparse
 import csv
 import json
 import os
+import socket
 import sys
 import time
 import urllib.error
@@ -164,12 +165,61 @@ _CITY_TO_AIRPORT_CODE = {
     "NHA": "CXR",  # Нячанг -> аэропорт Камрань (CXR)
 }
 
+_DNS_SINKHOLE_IPS = {"0.0.0.0", "::", "127.0.0.1", "::1"}
+
+
+def check_api_dns(host: str = "api.travelpayouts.com") -> str | None:
+    """
+    Проверяет, не заблокирован ли домен DNS-фильтром (ответ 0.0.0.0 / :: / loopback).
+    Возвращает понятное сообщение об ошибке или None, если адрес выглядит валидным.
+    """
+    try:
+        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    except Exception:
+        return None
+    ips = {info[4][0] for info in infos if info and len(info) > 4 and info[4]}
+    if ips and ips.issubset(_DNS_SINKHOLE_IPS):
+        return (
+            f"DNS заблокировал {host} (возвращается {', '.join(sorted(ips))}). "
+            "Добавьте api.travelpayouts.com и autocomplete.travelpayouts.com "
+            "в белый список AdGuard / DNS-фильтра на роутере."
+        )
+    return None
+
+
+def _search_places_local(query: str, limit: int = 12) -> list[dict]:
+    """Локальный фолбек-поиск аэропортов по встроенному справочнику ORIGIN/DESTINATION_GROUPS."""
+    q = str(query or "").strip().lower()
+    if not q:
+        return []
+    seen_codes = set()
+    results = []
+    for groups in (DESTINATION_GROUPS, ORIGIN_GROUPS):
+        for group_title, airports in groups.items():
+            group_clean = group_title.split(" ", 1)[-1] if " " in group_title else group_title
+            group_match = q in group_title.lower()
+            for code, city_name in airports.items():
+                if code in seen_codes:
+                    continue
+                if group_match or q in code.lower() or q in city_name.lower():
+                    seen_codes.add(code)
+                    results.append({
+                        "code": code,
+                        "name": city_name,
+                        "country": group_clean,
+                        "label": f"{city_name}, {group_clean}",
+                    })
+                    if len(results) >= limit:
+                        return results
+    return results
+
 
 def search_places(query: str, locale: str = "ru", limit: int = 12) -> list[dict]:
     """
     Ищет города и аэропорты в базе Aviasales по названию страны, города или IATA-коду.
     Например, по запросу «Вьетнам» вернёт Хошимин (SGN), Дананг (DAD), Нячанг (CXR),
     Фукуок (PQC), Ханой (HAN), Далат (DLI) и т.д.
+    При недоступности API использует локальный справочник аэропортов.
     """
     q = str(query or "").strip()
     if not q:
@@ -192,7 +242,7 @@ def search_places(query: str, locale: str = "ru", limit: int = 12) -> list[dict]
                 items = json.loads(resp.read().decode("utf-8"))
     except Exception as e:
         print(f"[!] Ошибка поиска аэропортов '{q}': {e}", file=sys.stderr)
-        return []
+        return _search_places_local(q, limit=limit)
 
     if not isinstance(items, list):
         return []
@@ -285,6 +335,7 @@ def fetch(
     destination: str = DESTINATION,
     currency: str = CURRENCY,
     one_way: bool = False,
+    raise_on_error: bool = False,
 ) -> list[dict]:
     """Запрос цен на месяц вылета (и месяц возврата для перелётов туда-обратно)."""
     active_token = token if token is not None else TOKEN
@@ -301,17 +352,32 @@ def fetch(
     }
     if not one_way and return_month:
         params["return_at"] = return_month
+    last_error = None
     for attempt in range(3):
         try:
             data = _http_get_json(API_URL, params=params, timeout=20)
             if not data.get("success", True):
-                print(f"[!] API вернул ошибку: {data}", file=sys.stderr)
+                err_msg = f"API Travelpayouts вернул ошибку: {data.get('error') or data}"
+                print(f"[!] {err_msg}", file=sys.stderr)
+                if raise_on_error:
+                    raise RuntimeError(err_msg)
                 return []
             return data.get("data", [])
+        except RuntimeError:
+            raise
         except Exception as e:
+            last_error = e
             print(f"[!] {origin}->{destination} {depart_month}->{return_month}, попытка {attempt + 1}: {e}",
                   file=sys.stderr)
-            time.sleep(2 * (attempt + 1))
+            dns_err = check_api_dns()
+            if dns_err:
+                if raise_on_error:
+                    raise RuntimeError(dns_err) from e
+                return []
+            if attempt < 2:
+                time.sleep(2 * (attempt + 1))
+    if raise_on_error and last_error is not None:
+        raise RuntimeError(f"Не удалось связаться с api.travelpayouts.com: {last_error}") from last_error
     return []
 
 
@@ -351,6 +417,7 @@ def collect(
     currency: str = CURRENCY,
     one_way: bool = False,
     delay: float = 0.3,
+    raise_on_all_failed: bool = False,
 ) -> list[dict]:
     active_origins = [o.upper().strip() for o in (origins if origins is not None else ORIGINS) if o]
 
@@ -379,19 +446,40 @@ def collect(
         )
 
     seen, results = set(), []
+    total_calls = 0
+    failed_calls = 0
+    last_error = None
+    dns_blocked = False
     for origin in active_origins:
+        if dns_blocked:
+            break
         for dest_code in active_destinations:
+            if dns_blocked:
+                break
             for dm in depart_months:
+                if dns_blocked:
+                    break
                 for rm in return_months:
-                    for t in fetch(
-                        origin,
-                        dm,
-                        rm,
-                        token=token,
-                        destination=dest_code,
-                        currency=currency,
-                        one_way=one_way,
-                    ):
+                    total_calls += 1
+                    try:
+                        raw_items = fetch(
+                            origin,
+                            dm,
+                            rm,
+                            token=token,
+                            destination=dest_code,
+                            currency=currency,
+                            one_way=one_way,
+                            raise_on_error=raise_on_all_failed,
+                        )
+                    except Exception as e:
+                        failed_calls += 1
+                        last_error = e
+                        raw_items = []
+                        if "DNS заблокировал" in str(e):
+                            dns_blocked = True
+                            break
+                    for t in raw_items:
                         try:
                             dep = parse_dt(t["departure_at"])
                             ret = None if one_way else parse_dt(t["return_at"])
@@ -445,6 +533,9 @@ def collect(
                         })
                     if delay > 0:
                         time.sleep(delay)  # не долбим API
+
+    if raise_on_all_failed and total_calls > 0 and failed_calls == total_calls and last_error is not None:
+        raise RuntimeError(str(last_error)) from last_error
 
     # сортировка: сначала цена, при равной цене — меньше времени в пути
     results.sort(key=lambda x: (x["price"], x["hours_to"] + x["hours_back"]))

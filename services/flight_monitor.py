@@ -634,6 +634,7 @@ class FlightMonitor:
                 currency=FLIGHT_CONFIG.get("currency", "rub"),
                 one_way=self.one_way,
                 delay=0.15,
+                raise_on_all_failed=True,
             )
 
             currency = FLIGHT_CONFIG.get("currency", "rub")
