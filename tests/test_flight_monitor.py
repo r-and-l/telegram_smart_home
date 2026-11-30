@@ -678,10 +678,11 @@ class TestFlightMonitor(unittest.TestCase):
         ]
         ctx = {"origins": ["MOW"], "destinations": ["SGN"], "max_price": 60000, "keywords": ["вьетнам", "sgn"]}
 
-        # 1. Gemini provider mock
-        gem = LLMClient(self.app, cfg={"enabled": True, "provider": "auto", "api_key": "AIzaFakeKey123"})
+        # 1. Gemini provider mock (auto-detects both AIza... and AQ.... keys)
+        gem = LLMClient(self.app, cfg={"enabled": True, "provider": "auto", "api_key": "AQ.FakeKey123"})
         self.assertTrue(gem.is_configured())
         self.assertIn("Gemini", gem.provider_label())
+        self.assertIn("gemini-3.8-flash", gem.provider_label())
         gem_payload = {
             "candidates": [{
                 "content": {

@@ -14,7 +14,7 @@ def _read_llm_config():
 
 _PROVIDER_DEFAULTS = {
     "gemini": {
-        "model": "gemini-2.5-flash",
+        "model": "gemini-3.8-flash",
         "base_url": "https://generativelanguage.googleapis.com/v1beta",
     },
     "openrouter": {
@@ -80,7 +80,7 @@ class LLMClient:
                     break
 
         if provider == "auto":
-            if api_key.startswith("AIza"):
+            if api_key.startswith(("AIza", "AQ.")):
                 provider = "gemini"
             elif api_key.startswith("sk-or-"):
                 provider = "openrouter"
